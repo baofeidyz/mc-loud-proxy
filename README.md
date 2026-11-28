@@ -16,6 +16,31 @@
 - **令牌热更新**：`POST /admin/token` 推送新令牌，写回配置并立即生效，不用重启
 - **上下文预算**：按模型窗口压缩历史，优先保住最新任务
 
+## 在 Windows 上运行
+
+代理本身是纯 Node，Windows 直接可用（工具透传、模型、`/setup`、`/admin/token` 全部正常）。
+
+```powershell
+# 1. 装 Node 18+：https://nodejs.org/
+node --version
+
+# 2. 下载本仓库，进目录
+cd mcloud-ai-proxy
+
+# 3. 启动
+powershell -ExecutionPolicy Bypass -File start.ps1
+# 停止： start.ps1 stop    状态： start.ps1 status
+
+# 4. 打开设置页粘贴令牌
+start http://127.0.0.1:8787/setup
+```
+
+**Windows 上更省事的取令牌方式**：不需要书签，浏览器 F12 直接看，或用 `token-refresh/refresh.mjs`（Playwright 自动抓取并推送）。
+
+**Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 相关能力——它们依赖 Android 的 `pm`/`am`/`dumpsys`。其余能力不受影响。
+
+---
+
 ## 快速开始
 
 ```bash
