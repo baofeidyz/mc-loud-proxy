@@ -1500,9 +1500,12 @@ function collectImages(messages) {
         if (typeof raw !== 'string') continue;
         const u = raw.trim();
         if (u.startsWith('data:')) { out.push({ kind: 'data', url: u }); continue; }
+        if (/^https?:\/\//i.test(u)) { out.push({ kind: 'http', url: u }); continue; }
         // 允许直接传 /v1/files 返回的 fileId（可带 mcloud: 前缀），省掉重复上传
         const id = u.replace(/^mcloud:/i, '');
-        if (/^F[\w-]{16,}$/.test(id)) out.push({ kind: 'id', id });
+        if (/^F[\w-]{16,}$/.test(id)) { out.push({ kind: 'id', id }); continue; }
+        // 部分客户端（如 Kelivo）直接给裸 base64，不带 data: 前缀
+        if (u.length > 100 && /^[A-Za-z0-9+/=\s]+$/.test(u)) out.push({ kind: 'b64', data: u.replace(/\s+/g, '') });
       }
     }
   }
@@ -3795,7 +3798,22 @@ document.getElementById('s').onclick=async()=>{
         for (const it of imgs.slice(0, 4)) {
           if (it.kind === 'id') { imageFileIds.push(it.id); continue; }
           try {
-            const up = await uploadImage(it.url);
+            let up;
+            if (it.kind === 'http') {
+              const r0 = await fetch(it.url);
+              if (!r0.ok) throw new Error('下载图片失败: ' + r0.status);
+              const ct = r0.headers.get('content-type') || 'image/png';
+              const buf0 = Buffer.from(await r0.arrayBuffer());
+              const nm = 'img_' + crypto.createHash('sha256').update(buf0).digest('hex').slice(0, 12) + '.' + (ct.split('/')[1] || 'png');
+              up = await uploadBuffer(buf0, nm, ct);
+            } else if (it.kind === 'b64') {
+              const buf0 = Buffer.from(it.data, 'base64');
+              const mime0 = buf0[0] === 0x89 ? 'image/png' : buf0[0] === 0xff ? 'image/jpeg' : 'image/png';
+              const nm = 'img_' + crypto.createHash('sha256').update(buf0).digest('hex').slice(0, 12) + (mime0 === 'image/jpeg' ? '.jpg' : '.png');
+              up = await uploadBuffer(buf0, nm, mime0);
+            } else {
+              up = await uploadImage(it.url);
+            }
             imageFileIds.push(up.fileId);
             if (CFG.debug) console.log('[图片] 已上传', up.name, up.size, 'B →', up.fileId);
           } catch (e) {
