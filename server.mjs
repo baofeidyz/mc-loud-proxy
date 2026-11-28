@@ -52,7 +52,7 @@ function loadConfig() {
     baseUrl: (process.env.MCLOUD_AI_BASE || f.baseUrl || 'https://ai.yun.139.com').replace(/\/+$/, ''),
     port: Number(process.env.PORT || f.port || 8787),
     host: process.env.HOST || f.host || '127.0.0.1',
-    model: process.env.MCLOUD_MODEL || f.model || 'blian_qwen38_flash',
+    model: process.env.MCLOUD_MODEL || f.model || 'huoshan_deepseek_v4_1_flash',
     apiKey: process.env.PROXY_KEY || f.apiKey || '',
     sourceChannel: String(f.sourceChannel || '101'),
     clientInfo:
@@ -3352,7 +3352,28 @@ document.getElementById('s').onclick=async()=>{
         return bad(res, 403, '只允许本机访问，或提供 x-admin-token', 'forbidden');
       const b = await readBody(req);
       const raw = String(b.text || b.authorization || '');
-      const hit = /Basic\s+[A-Za-z0-9+/=]+/i.exec(raw);
+      let hit = /Basic\s+[A-Za-z0-9+/=]+/i.exec(raw);
+      // App 抓到的是登录响应里的原始 token，不是 Basic 串：这里补成 Basic。
+      // 账号沿用配置里的（手机号不常变），token 取响应里的 token/authToken。
+      if (!hit) {
+        const m = /"token"\s*:\s*"([^"]{16,})"/.exec(raw) || /"authToken"\s*:\s*"([^"]{16,})"/.exec(raw);
+        // 账号优先取请求体里带的（APK 从登录页输入框读到），其次取配置，最后从文本里找
+        const acct = String(b.account || '').trim()
+          || (/^1[3-9]\d{9}$/.exec(/"account"\s*:\s*"(1[3-9]\d{9})"/.exec(raw)?.[1] || '') ? /"account"\s*:\s*"(1[3-9]\d{9})"/.exec(raw)[1] : '')
+          || CFG.account;
+        if (m && acct) {
+          const auth = buildBasic(acct, m[1]);
+          const parsedRaw = parseAuthorization(auth);
+          if (parsedRaw) {
+            persistConfig({ authorization: auth, account: acct, realToken: m[1] });
+            CFG.authorization = auth; CFG.account = acct; CFG.realToken = m[1];
+            let uid = CFG.userId;
+            if (!uid) { try { uid = await ensureUserId(); } catch {} }
+            console.log('[setup] 从登录响应还原令牌，账号', acct, 'userId', uid || '(未获取)');
+            return json(res, 200, { ok: true, account: acct, userId: uid || null, expiresAt: parsedRaw.expiresAt, source: 'login-response' });
+          }
+        }
+      }
       const parsed = hit ? parseAuthorization(hit[0]) : null;
       if (!parsed) return bad(res, 400, '没找到合法的 Basic 令牌，检查是否复制完整', 'invalid_request_error');
       const auth = hit[0].trim();
