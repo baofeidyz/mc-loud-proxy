@@ -27,9 +27,11 @@ node --version
 # 2. 下载本仓库，进目录
 cd mcloud-ai-proxy
 
-# 3. 启动
+# 3. 启动（双击 start.cmd 也行）
+start.cmd
+# 或者命令行：
 powershell -ExecutionPolicy Bypass -File start.ps1
-# 停止： start.ps1 stop    状态： start.ps1 status
+# 停止： start.cmd stop    状态： start.cmd status
 
 # 4. 打开设置页粘贴令牌
 start http://127.0.0.1:8787/setup
