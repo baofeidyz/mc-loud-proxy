@@ -122,7 +122,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 ## 已知限制
 
 - 上游没有原生 tools 协议，工具调用靠文本标记，**弱模型可能只描述不调用**；代理会拒绝空参数并要求重出，但不保证 100%
-- **图片理解未打通**：上传链路（createFile → PUT → complete）可用，但聊天侧 `imageList` 返回空内容，`fileList` 报"文件不存在"，需要抓 App 真实请求确认字段
+- **图片支持**：走个人云盘上传（`/hcy/file/create` → PUT → complete），fileId 放进 `attachmentTypeList:[3] + fileList`。`image_url` 可直接传 `data:` URL，也可传 `/v1/files` 返回的 `mcloud:<fileId>`
 - 令牌会过期（通常数周），过期需重新获取，可用 `/admin/token` 热更新
 - 上游模型受账号白名单限制：目录里有的模型不一定能切
 - 上下文窗口小（部分模型仅 9000 字符），工具清单会占用可观预算

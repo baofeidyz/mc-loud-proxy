@@ -1439,48 +1439,53 @@ async function callUpstream(opts) {
  * 云盘三步上传：createFile → PUT(uploadUrl) → complete
  * 成功后返回 fileId，可放进 attachment.dialogueIdList 或 imageList。
  */
+async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
+  // 个人云盘上传链路（create → PUT → complete）。
+  // 聊天附件只认个人云盘域的 fileId，知识库 fileId 会报 10022023「文件(目录)已经不存在」。
+  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  const H = upstreamHeaders(crypto.randomUUID());
+  delete H.Accept;                 // 上传接口返回 JSON，不能带 Accept: text/event-stream
+  H['x-yun-api-version'] = 'v1';
+  const api = async (path, body) => {
+    const r = await fetch(`https://personal-kd-njs.yun.139.com/hcy/file/${path}`, {
+      method: 'POST', headers: H, body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => null);
+    if (!j || j.success !== true) throw new Error(j?.message || `云盘接口失败: ${path}`);
+    return j.data;
+  };
+  const created = await api('create', {
+    fileRenameMode: 'refuse',
+    contentType: mime,
+    type: 'file',
+    name,
+    size: buf.length,
+    contentHashAlgorithm: 'sha256',
+    contentHash: sha,
+    partInfos: [{ parallelHashCtx: { partOffset: 0 }, partNumber: 1, partSize: buf.length }],
+    parentPath: '/AI空间/AI助手/对话文件/本地上传',
+  });
+  const fileId = created.fileId;
+  const uploadUrl = created?.partInfos?.[0]?.uploadUrl;
+  if (uploadUrl) {
+    const put = await fetch(uploadUrl, {
+      method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: buf,
+    });
+    if (!put.ok) throw new Error(`上传 PUT 失败: ${put.status}`);
+    await api('complete', {
+      fileId, uploadId: created.uploadId, contentHash: sha, contentHashAlgorithm: 'sha256', size: buf.length,
+    });
+  }
+  return { fileId, name, size: buf.length, mime, rapid: !uploadUrl };
+}
+
 async function uploadImage(dataUrl, fileName = 'image.png') {
-  const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(String(dataUrl || ''));
+  const m = /^data:([^;,]+);base64,(.+)$/.exec(String(dataUrl || ''));
   if (!m) throw new Error('不是合法的 data URL');
   const mime = m[1];
   const buf = Buffer.from(m[2], 'base64');
-  const hash = crypto.createHash('sha256').update(buf).digest('hex');
   const ext = (mime.split('/')[1] || 'png').replace('jpeg', 'jpg');
-  const name = fileName || `image.${ext}`;
-  const UP = '/api/outer/assistant/knowledge/personal/v2';
-
-  const api = async (path, body) => {
-    const tid = crypto.randomUUID();
-    const h = upstreamHeaders(tid);
-    h['x-yun-api-version'] = 'v1';
-    delete h.Accept;
-    const r = await fetch(`${CFG.baseUrl}${UP}${path}`, {
-      method: 'POST', headers: h, body: JSON.stringify({ userId: CFG.userId, sourceChannel: CFG.sourceChannel, ...body }),
-    });
-    const j = await r.json().catch(() => null);
-    if (!j || j.success !== true) throw new Error(j?.message || `上传接口失败: ${path}`);
-    return j.data;
-  };
-
-  const created = await api('/file/upload/createFile', {
-    name, size: buf.length, contentHashAlgorithm: 'SHA256', contentHash: hash,
-    partInfos: [{ partNumber: 1, partSize: buf.length, contentHash: hash }],
-  });
-  // 秒传：相同内容的文件二次上传时 partInfos 为 null，文件已在云盘，直接可用
-  const url = created?.partInfos?.[0]?.uploadUrl;
-  if (!url) {
-    if (created?.rapidUpload || created?.fileId) {
-      if (CFG.debug) console.log('[图片] 秒传命中，跳过 PUT');
-      return { fileId: created.fileId, name, size: buf.length, mime, rapid: true };
-    }
-    throw new Error('未拿到 uploadUrl');
-  }
-  const put = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
-  if (!put.ok) throw new Error(`上传 PUT 失败: ${put.status}`);
-  const done = await api('/file/upload/complete', {
-    fileId: created.fileId, uploadId: created.uploadId, contentHash: hash, contentHashAlgorithm: 'SHA256',
-  });
-  return { fileId: done.fileId || created.fileId, name, size: buf.length, mime };
+  return uploadBuffer(buf, fileName || `image.${ext}`, mime);
 }
 
 /** 从 OpenAI messages 里收集图片 data URL */
@@ -1491,8 +1496,13 @@ function collectImages(messages) {
     if (!Array.isArray(c)) continue;
     for (const part of c) {
       if (part?.type === 'image_url') {
-        const u = part.image_url?.url || part.image_url;
-        if (typeof u === 'string' && u.startsWith('data:')) out.push(u);
+        const raw = part.image_url?.url || part.image_url;
+        if (typeof raw !== 'string') continue;
+        const u = raw.trim();
+        if (u.startsWith('data:')) { out.push({ kind: 'data', url: u }); continue; }
+        // 允许直接传 /v1/files 返回的 fileId（可带 mcloud: 前缀），省掉重复上传
+        const id = u.replace(/^mcloud:/i, '');
+        if (/^F[\w-]{16,}$/.test(id)) out.push({ kind: 'id', id });
       }
     }
   }
@@ -3419,39 +3429,25 @@ document.getElementById('s').onclick=async()=>{
     }
 
     // OpenAI 兼容的文件上传：POST /v1/files {filename, data(base64)} 或 {filename, url}
-    // 走云盘知识库上传链路（createFile → PUT → complete），返回可复用的 fileId。
+    // 走个人云盘上传链路，返回的 fileId 可直接用于聊天附件。
     if ((p === '/v1/files' || p === '/files') && req.method === 'POST') {
       const b = await readBody(req);
       const name = String(b.filename || b.name || 'file.bin');
+      const mime = String(b.content_type || b.mime || 'application/octet-stream');
       let buf = null;
       if (b.data) buf = Buffer.from(String(b.data).replace(/^data:[^,]*,/, ''), 'base64');
-      else if (b.url) { try { const r0 = await fetch(String(b.url)); buf = Buffer.from(await r0.arrayBuffer()); } catch (e) { return bad(res, 400, '下载 url 失败: ' + e.message, 'invalid_request_error'); } }
+      else if (b.url) {
+        try { const r0 = await fetch(String(b.url)); buf = Buffer.from(await r0.arrayBuffer()); }
+        catch (e) { return bad(res, 400, '下载 url 失败: ' + e.message, 'invalid_request_error'); }
+      }
       if (!buf || !buf.length) return bad(res, 400, '缺少 data(base64) 或 url', 'invalid_request_error');
-      const hash = crypto.createHash('sha256').update(buf).digest('hex');
-      const api = async (path, body) => {
-        const uh = upstreamHeaders(crypto.randomUUID());
-        delete uh.Accept;   // 上传接口返回 JSON，带上 Accept: text/event-stream 会拿到非 JSON
-        const r1 = await fetch(`${CFG.baseUrl}/api/outer/assistant/knowledge/personal/v2${path}`, {
-          method: 'POST', headers: uh,
-          body: JSON.stringify({ userId: CFG.userId, sourceChannel: CFG.sourceChannel, ...body }),
-        });
-        const j = await r1.json().catch(() => null);
-        if (!j || j.success !== true) throw new Error(j?.message || '上传接口失败: ' + path);
-        return j.data;
-      };
       try {
-        const created = await api('/file/upload/createFile', {
-          name, size: buf.length, contentHashAlgorithm: 'SHA256', contentHash: hash,
-          partInfos: [{ partNumber: 1, partSize: buf.length, contentHash: hash }],
+        const up = await uploadBuffer(buf, name, mime);
+        console.log('[files] 已上传', name, buf.length, 'B →', up.fileId);
+        return json(res, 200, {
+          id: up.fileId, object: 'file', bytes: buf.length, filename: name,
+          purpose: b.purpose || 'assistants', created_at: Math.floor(Date.now() / 1000),
         });
-        const uploadUrl = created?.partInfos?.[0]?.uploadUrl;
-        if (!uploadUrl) return json(res, 200, { id: created?.fileId || '', object: 'file', bytes: buf.length, filename: name, purpose: b.purpose || 'assistants' });
-        const put = await fetch(uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
-        if (!put.ok) return bad(res, 502, '上传 PUT 失败: ' + put.status, 'upstream_error');
-        const done = await api('/file/upload/complete', { fileId: created.fileId, uploadId: created.uploadId, contentHash: hash, contentHashAlgorithm: 'SHA256' });
-        const id = done.fileId || created.fileId;
-        console.log('[files] 已上传', name, buf.length, 'B →', id);
-        return json(res, 200, { id, object: 'file', bytes: buf.length, filename: name, purpose: b.purpose || 'assistants', created_at: Math.floor(Date.now() / 1000) });
       } catch (e) {
         return bad(res, 502, e.message, 'upstream_error');
       }
@@ -3796,9 +3792,10 @@ document.getElementById('s').onclick=async()=>{
       let imageFileIds = [];
       const imgs = collectImages(messages);
       if (imgs.length) {
-        for (const d of imgs.slice(0, 4)) {
+        for (const it of imgs.slice(0, 4)) {
+          if (it.kind === 'id') { imageFileIds.push(it.id); continue; }
           try {
-            const up = await uploadImage(d);
+            const up = await uploadImage(it.url);
             imageFileIds.push(up.fileId);
             if (CFG.debug) console.log('[图片] 已上传', up.name, up.size, 'B →', up.fileId);
           } catch (e) {
