@@ -49,15 +49,18 @@ start http://127.0.0.1:8787/setup
 # 1. 依赖：Node 18+（Node 26 实测），只需内置模块
 node --version
 
-# 2. 配置：只填一项
+# 2. 配置：可以完全不填
 cp config.example.json config.json
-# 打开 config.json，把 authorization 填成你抓到的 "Basic ..." 整串
-# account 从令牌里解析，userId 启动时自动换取并写回 —— 都不用管
+# authorization 留空也行 —— 用下面的 APK 登录一次会自动写进去
+# account / realToken 从令牌解析，userId 启动时自动换取并写回
 
 # 3. 启动（Android 上必须用 bash，见下）
 bash start.sh
 
-# 4. 也可以不开配置文件：手机浏览器打开 http://127.0.0.1:8787/setup 粘贴令牌
+# 4. 取令牌（三选一）
+#    a) 手机装 TokenCatcher.apk，在里面登录一次，自动推送（最省事）
+#    b) 手机浏览器打开 http://127.0.0.1:8787/setup 粘贴令牌
+#    c) 电脑 F12 复制 Authorization，再粘贴到 /setup
 
 # 5. 验证
 curl -s http://127.0.0.1:8787/health
