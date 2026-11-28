@@ -38,6 +38,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 > **Android / Termux**：`/storage/emulated/0` 以 noexec 挂载，`./start.sh` 会 Permission denied，必须 `bash start.sh`。
 
+> **没有电脑怎么取令牌**：用手机浏览器打开 [`docs/get-token.html`](docs/get-token.html)，里面有两个书签脚本，全程在手机上完成，不需要 F12。
+
 ## 配置
 
 | 字段 | 说明 |
