@@ -1147,13 +1147,25 @@ function buildClientDialogue(messages, tools, { budget = 40000, sink, identity =
   // Keep raw history if the coalesced representation itself cannot fit intact.
   const useSnapshots=snapshotText.length>0 && snapshotText.length+2<room*.9;
   if(useSnapshots)room-=snapshotText.length+2;
+  // 旧工具结果压缩：只保留最近 2 条全文，更早的压成「首 400 字 + 原长」。
+  // 依据：模型继续干活靠的是最近一次结果；更早的只需要知道"做过什么、大概返回了什么"。
+  let toolSeen = 0;
   for(let i=messages.length-1;i>=0&&room>100;i--){
     const m=messages[i];if((useSnapshots&&snapshots.absorbed.has(i))||i===currentIndex || m.role==='system'||m.role==='developer')continue;
     let text=m.role==='user'?userText(m):contentToText(m.content);if(m.role==='user'&&!text)continue;
     text=stripProgress(text);
     if(m.role==='assistant'&&m.tool_calls?.length)text+='\n'+m.tool_calls.map(c=>JSON.stringify({id:c.id,name:c.function?.name,arguments:c.function?.arguments})).join('\n');
     const role=m.role==='tool'?`工具结果 id=${m.tool_call_id||''}`:m.role;
-    const limit=Math.min(room-role.length-40, m.role==='tool'?12000:6000); if(limit<1)break;
+    let toolCap = 12000;
+    if (m.role==='tool') {
+      toolSeen++;
+      if (toolSeen > 2) {
+        const raw = text.length;
+        text = text.slice(0, 400) + (raw > 400 ? `\n…（旧结果已压缩，原长 ${raw} 字符）` : '');
+        toolCap = 600;
+      }
+    }
+    const limit=Math.min(room-role.length-40, m.role==='tool'?toolCap:6000); if(limit<1)break;
     if(text.length>limit)text=text.slice(0,Math.floor(limit*.65))+'\n[旧内容中段省略]\n'+text.slice(-Math.floor(limit*.35));
     const line=`【${role}】${text}`;
     if(line.length>room)break;history.unshift(line);room-=line.length+2;
