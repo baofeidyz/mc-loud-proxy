@@ -1,6 +1,6 @@
 # mcloud-ai-proxy
 
-把中国移动云盘内置的 AI（灵犀）包装成 **OpenAI 兼容接口**，让 ChatBox、Kelivo、自研 App、Agent 框架等任意客户端都能像调用 `/v1/chat/completions` 一样使用它。
+把中国移动云盘内置的 AI（灵犀）包装成 **OpenAI 兼容接口**，让 Deepseek harness、Kelivo、ChatBox、Agent 框架等任意客户端都能像调用 `/v1/chat/completions` 一样使用它。
 
 上游有纯文本对话和上传文件道通，没有 `tools` 协议。本项目用「提示词 + 文本标记」模拟工具调用，并把**执行权交回客户端**：模型只负责说要调什么，真正干活的是调用方。
 
