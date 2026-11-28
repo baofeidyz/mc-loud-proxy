@@ -1,111 +1,172 @@
 # mcloud-ai-proxy
 
-把中国移动云盘内置的 AI（灵犀）包装成一个 **OpenAI 兼容接口**，让任意客户端（ChatBox、Kelivo、自研 App、Agent 框架）都能把它当成标准 `/v1/chat/completions` 使用。
+把中国移动云盘内置的 AI（灵犀）包装成 **OpenAI 兼容接口**，让 ChatBox、Kelivo、自研 App、Agent 框架等任意客户端都能像调用 `/v1/chat/completions` 一样使用它。
 
-上游只有文本对话通道，没有 tools 协议。本项目把工具调用做成**提示词 + 文本标记**的模拟层，并把执行权交回客户端 —— 也就是说：**模型负责说要调什么，客户端负责真正执行**。
-
-## 特性
-
-- **OpenAI 兼容**：`/v1/chat/completions`、`/v1/models`，支持流式（SSE）
-- **客户端工具透传**：客户端传 `tools`，模型输出的调用以标准 `tool_calls` 返回，由客户端执行，结果用 `role:"tool"` 回传后模型继续
-- **多调用**：一次响应可返回多个 `tool_calls`，各带稳定 `id`
-- **参数校验**：按客户端声明的 JSON Schema 校验，缺必填字段要求模型重出，不替它猜
-- **模型自动发现**：启动时拉上游模型清单，新模型上线无需改代码
-- **身份覆盖**：上游会自称"中国移动云盘 AI 助手/灵犀"，可覆盖为实际模型名（可关）
-- **进度行**：模型每轮末尾输出 `[进度] 已完成：…；现在：…`，代理校验后提到任务下方
-- **令牌热更新**：`POST /admin/token` 推送新令牌，写回配置并立即生效，不用重启
-- **上下文预算**：按模型窗口压缩历史，优先保住最新任务
-
-## 在 Windows 上运行
-
-代理本身是纯 Node，Windows 直接可用（工具透传、模型、`/setup`、`/admin/token` 全部正常）。
-
-```powershell
-# 1. 装 Node 18+：https://nodejs.org/
-node --version
-
-# 2. 下载本仓库，进目录
-cd mcloud-ai-proxy
-
-# 3. 启动（双击 start.cmd 也行）
-start.cmd
-# 或者命令行：
-powershell -ExecutionPolicy Bypass -File start.ps1
-# 停止： start.cmd stop    状态： start.cmd status
-
-# 4. 打开设置页粘贴令牌
-start http://127.0.0.1:8787/setup
-```
-
-**Windows 上的取令牌**：TokenCatcher 只会推到 `127.0.0.1:8787`，代理跑在电脑时用不上。此时打开 `http://127.0.0.1:8787/setup`，从浏览器开发者工具复制 `Authorization` 粘进去即可。
-
-**Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 相关能力——它们依赖 Android 的 `pm`/`am`/`dumpsys`。其余能力不受影响。
+上游只有纯文本对话通道，没有 `tools` 协议。本项目用「提示词 + 文本标记」模拟工具调用，并把**执行权交回客户端**：模型只负责说要调什么，真正干活的是调用方。
 
 ---
 
-## 快速开始
+## 快速开始（Android / Termux）
 
 ```bash
-# 1. 依赖：Node 18+（Node 26 实测），只需内置模块
+# 1. 依赖：Node 18+（Node 26 实测），只用内置模块，无 npm 依赖
 node --version
 
-# 2. 配置：可以完全不填
-cp config.example.json config.json
-# authorization 留空也行 —— 用下面的 APK 登录一次会自动写进去
-# account / realToken 从令牌解析，userId 启动时自动换取并写回
-
-# 3. 启动（Android 上必须用 bash，见下）
+# 2. 启动（不需要先准备 config.json）
 bash start.sh
 
-# 4. 取令牌：手机装 tools/token-catcher/TokenCatcher.apk，登录一次，自动写入
+# 3. 取令牌：装 tools/token-catcher/TokenCatcher.apk，在里面登录一次
+#    令牌、手机号、userId 会自动写入 config.json
 
-# 5. 验证
+# 4. 验证
 curl -s http://127.0.0.1:8787/health
-curl -s http://127.0.0.1:8787/v1/chat/completions \
-  -H 'content-type: application/json' \
-  -d '{"model":"huoshan_deepseek_v4_1_flash","messages":[{"role":"user","content":"你好"}]}'
 ```
 
-> **Android / Termux**：`/storage/emulated/0` 以 noexec 挂载，`./start.sh` 会 Permission denied，必须 `bash start.sh`。
+> **必须用 `bash start.sh`**：Android 上 `/storage/emulated/0` 以 noexec 挂载，`./start.sh` 会 Permission denied。
+
+启动后默认监听 `http://127.0.0.1:8787`，OpenAI 兼容地址是 `http://127.0.0.1:8787/v1`。
+
+### 最简调用
+
+```bash
+curl -s http://127.0.0.1:8787/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"你好"}]}'
+```
+
+不传 `model` 时使用默认模型 `DeepSeek-V4.1-Flash`。
+
+---
+
+## 取令牌
+
+云盘 AI 接口需要 `Authorization: Basic base64("pc:手机号:令牌")`，而令牌只出现在登录响应里一次。
+
+### 推荐：TokenCatcher（手机，全自动）
+
+1. 安装 `tools/token-catcher/TokenCatcher.apk`（debug 签名，需允许未知来源）
+2. 打开，等页面加载
+3. 手机号 + 验证码登录
+4. 看到「令牌已写入代理 ✓」即完成
+
+它加载网页版登录页，注入钩子截获登录响应里的 `token` 和手机号，POST 给本机 `/setup`。推送地址固定 `127.0.0.1:8787`，所以**代理必须跑在同一台手机上**。
+
+源码和构建脚本在 `tools/token-catcher/`，`bash build.sh` 可自行出包。
+
+### 备用：手动粘贴
+
+打开 `http://127.0.0.1:8787/setup`，把任意来源的 `Basic ...` 整串粘进去，多余文字会被忽略。
+
+> ⚠️ **在网页版登录会顶掉 App 侧的旧令牌**（同账号会话互踢）。所以取令牌就用 TokenCatcher 登录，别在浏览器里再登一次。
+
+令牌通常几周后过期，到期后重复上面的步骤即可，无需重启。
+
+---
+
+## 在 Windows 上运行
+
+代理是纯 Node，Windows 直接可用。
+
+```powershell
+# 双击 start.cmd，或命令行：
+start.cmd
+# 停止： start.cmd stop
+# 状态： start.cmd status
+```
+
+Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机），改用 `/setup` 手动粘贴。
+
+**Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 系列——它们依赖 Android 的 `pm` / `am` / `dumpsys`。其余能力不受影响。
+
+---
+
+## 特性
+
+| 能力 | 说明 |
+|---|---|
+| **OpenAI 兼容** | `/v1/chat/completions`、`/v1/models`，支持 SSE 流式 |
+| **工具透传** | 客户端传 `tools`，模型输出以标准 `tool_calls` 返回，由客户端执行，结果用 `role:"tool"` 回传后模型继续 |
+| **多调用** | 一次响应可返回多个 `tool_calls`，各带稳定 `id` |
+| **参数校验** | 按客户端声明的 JSON Schema 校验；缺必填字段要求模型重出，不替它猜 |
+| **模型自动发现** | 启动时拉上游模型清单，新模型上线无需改代码 |
+| **图片理解** | 上传走个人云盘，`image_url` 支持 `data:` / 裸 base64 / `http(s)` / `mcloud:<fileId>` |
+| **文件上传** | `POST /v1/files` 上传后返回可复用的 `fileId` |
+| **身份覆盖** | 上游默认自称「中国移动云盘 AI 助手/灵犀」，可覆盖为实际模型名 |
+| **进度汇总** | 按工具调用账本自动汇总「已完成 / 现在」，插在任务下方，**不显示在正文里** |
+| **令牌热更新** | `POST /admin/token` 推送新令牌，写回配置并立即生效，不用重启 |
+| **上下文预算** | 按模型窗口压缩历史，优先保住最新任务 |
+
+---
 
 ## 配置
 
+`config.json` 可以完全不填——TokenCatcher 登录后会自动写入。
+
 | 字段 | 说明 |
 |---|---|
-| `authorization` | **只需这一项**，填完整 `Basic xxx` |
-| `account` | 可选，留空时从令牌里解析 |
-| `realToken` | 可选，留空时从令牌里解析 |
-| `userId` | 可选，留空时用令牌向 `user-njs` 换取并写回 |
+| `authorization` | **只需这一项**，完整 `Basic xxx` |
+| `account` | 可选，留空时从令牌解析 |
+| `realToken` | 可选，留空时从令牌解析 |
+| `userId` | 可选，留空时用令牌向 `user-njs/getUser` 换取并写回 |
 | `baseUrl` | 上游地址，默认 `https://ai.yun.139.com` |
-| `model` | 默认模型 |
+| `model` | 默认模型，默认 `huoshan_deepseek_v4_1_flash` |
 | `port` / `host` | 监听地址，默认 `8787` / `127.0.0.1` |
 | `apiKey` | 设置后 `/v1` 需要 `Authorization: Bearer <apiKey>` |
-| `adminToken` | 设置后启用 `POST /admin/token` |
+| `adminToken` | 设置后启用 `POST /admin/token` 与 `/setup` 的跨机访问 |
+| `sourceChannel` | 上游渠道号，默认 `101` |
 | `debug` | 打印请求体、对话与上游模型 |
 
-环境变量优先级高于配置文件：`MCLOUD_ACCOUNT`、`MCLOUD_REAL_TOKEN`、`MCLOUD_AUTHORIZATION`、`MCLOUD_USER_ID`、`PORT`、`PROXY_KEY`、`ADMIN_TOKEN`、`MCLOUD_MODEL` 等。
+环境变量优先于配置文件：`MCLOUD_ACCOUNT`、`MCLOUD_REAL_TOKEN`、`MCLOUD_AUTHORIZATION`、`MCLOUD_USER_ID`、`MCLOUD_MODEL`、`PORT`、`HOST`、`PROXY_KEY`、`ADMIN_TOKEN`。
+
+---
 
 ## 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 健康检查，含 `tokenExpiresAt` |
+| GET | `/health` | 健康检查，含 `tokenExpiresAt`、`userIdConfigured` |
 | GET | `/v1/models` | 模型清单（优先上游实时列表） |
-| POST | `/v1/files` | 上传文件到云盘，返回 `fileId`（`{filename, data(base64)}` 或 `{filename, url}`） |
-| POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream` |
+| POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream`、`reasoning_effort` |
+| POST | `/v1/files` | 上传文件，返回 `fileId` |
+| GET/POST | `/setup` | 接收令牌并写回配置（默认仅回环地址） |
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
-| GET/POST | `/setup` | 接收令牌并写回配置（仅回环地址）；TokenCatcher 推的就是这里 |
 | POST | `/raw` | 调试：原样打印上游 SSE 并落盘 |
 
 ### 工具调用协议
 
-客户端正常传 `tools` 即可，代理会把清单写进提示词，并要求模型输出：
+客户端正常传 `tools` 即可。代理把清单写进提示词，要求模型输出：
 
 ```
 <tool_call>{"name":"工具名","arguments":{...}}</tool_call>
 ```
 
-代理解析后转成标准 `tool_calls` 返回。也兼容 DeepSeek 原生 DSML 与裸 JSON。
+代理解析后转成标准 `tool_calls` 返回。同时兼容 DeepSeek 原生 DSML 与裸 JSON 对象。
+
+客户端回传结果：
+
+```json
+{"role":"tool","tool_call_id":"call_xxx","name":"read","content":"文件内容"}
+```
+
+### 图片与文件
+
+三种方式任选：
+
+```jsonc
+// 1) data URL
+{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0..."}}
+
+// 2) 裸 base64（Kelivo 等客户端就是这么发的，会自动嗅探 PNG/JPEG）
+{"type":"image_url","image_url":{"url":"iVBORw0..."}}
+
+// 3) 先上传拿 id，再引用（省带宽、可复用）
+//    POST /v1/files {"filename":"a.png","content_type":"image/png","data":"<base64>"}
+{"type":"image_url","image_url":{"url":"mcloud:Fxxxxxxxx"}}
+```
+
+上传链路是个人云盘：`/hcy/file/create` → PUT 到 EOS 预签名地址 → `/hcy/file/complete`，然后以 `attachmentTypeList:[3] + fileList` 附加到对话。
+
+---
 
 ## 环境变量（行为开关）
 
@@ -114,33 +175,55 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 | `TOOLS_MODE` | `client` | `client` 客户端工具为主；`cloud` 旧行为；`all` 全量 |
 | `DELEGATE_TOOLS` | `1` | `0` 一律代理内部执行 |
 | `IDENTITY_MODE` | `always` | `always` / `auto` / `off`，身份覆盖开关 |
-| `PROGRESS_MODE` | `on` | 进度行开关 |
+| `PROGRESS_MODE` | `on` | 进度汇总开关 |
 | `MAX_TOOL_ROUNDS` | `20` | 内部工具执行最大轮次 |
 | `MCLOUD_DUMP_SYS` | 关 | `1` 时把完整系统指令与正文落盘，便于核对提示词 |
 | `MODS_DIRS` | 见代码 | 额外扫描的 mods 目录（冒号分隔） |
 
+---
+
 ## 已知限制
 
-- 上游没有原生 tools 协议，工具调用靠文本标记，**弱模型可能只描述不调用**；代理会拒绝空参数并要求重出，但不保证 100%
-- **图片支持**：走个人云盘上传（`/hcy/file/create` → PUT → complete），fileId 放进 `attachmentTypeList:[3] + fileList`。`image_url` 可直接传 `data:` URL，也可传 `/v1/files` 返回的 `mcloud:<fileId>`
-- 令牌会过期（通常数周），过期需重新获取，可用 `/admin/token` 热更新
-- 上游模型受账号白名单限制：目录里有的模型不一定能切
-- 上下文窗口小（部分模型仅 9000 字符），工具清单会占用可观预算
+- **上游没有原生 tools 协议**：调用靠文本标记，弱模型可能只描述不调用。代理会拒绝空参数并要求重出，但不保证 100%。
+- **模型受账号白名单限制**：`/v1/models` 里列出的模型不一定都能切，切换失败会明确报错而不是静默降级。
+- **令牌会过期**：通常几周，到期用 TokenCatcher 重新登录一次即可。
+- **上下文窗口小**：部分模型仅 9000 字符，工具清单会占用可观预算，工具多时会被压缩成索引形式。
+- **DSH 发图目前拿不到真图**：DSH 只把虚拟路径（`Attached file: … Path: /chat/attachments/…`）写进提示词，图片数据没有出 DSH，代理无法读取。此时模型会明确回答「没有收到图片」，不会编造内容。
+
+---
 
 ## 安全
 
-- `config.json` 含账号与令牌，**不要提交**
+- `config.json` 含账号与令牌，**已在 `.gitignore` 中，不要提交**
 - `/admin/token` 能改上游凭据，务必设随机 `adminToken`，且不要把端口暴露到公网
 - 本项目通过非公开接口访问上游，仅供个人学习与自用，请自行评估账号风险
+- TokenCatcher 是 debug 签名 APK，只向 `127.0.0.1` 推送，不要改成本机以外的地址
 
-## 目录
+---
+
+## 目录结构
 
 ```
-server.mjs          主程序（单文件）
-start.sh            启动/停止/状态
-config.example.json 配置模板
+server.mjs                  主程序（单文件，约 4000 行，零 npm 依赖）
+start.sh                    Android/Termux 启动脚本
+start.ps1 / start.cmd       Windows 启动脚本
+config.example.json         配置模板
+tools/token-catcher/        取令牌用的 WebView 壳（APK + 源码 + build.sh）
 ```
+
+---
+
+## 发布
+
+Release 页提供两个附件：
+
+- `mcloud-ai-proxy-source.zip` — 全部源码
+- `TokenCatcher.apk` — 手机端取令牌工具
+
+解压后 `bash start.sh` 即可，无需 clone。
+
+---
 
 ## 许可
 
-见仓库 LICENSE。
+本仓库暂未附带许可证文件，默认保留所有权利。如需二次分发或商用，请先联系作者。
