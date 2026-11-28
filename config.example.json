@@ -1,0 +1,15 @@
+{
+  "account": "你的手机号",
+  "realToken": "从网页端 Authorization 里取出的令牌部分",
+  "authorization": "",
+  "userId": "云盘用户 id",
+  "sessionId": "",
+  "baseUrl": "https://ai.yun.139.com",
+  "model": "huoshan_deepseek_v4_1_flash",
+  "port": 8787,
+  "host": "127.0.0.1",
+  "apiKey": "",
+  "adminToken": "",
+  "sourceChannel": "101",
+  "debug": false
+}

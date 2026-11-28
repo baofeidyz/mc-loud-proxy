@@ -1,0 +1,24 @@
+# 凭据
+config.json
+config.json.*
+*.pem
+*.key
+.env
+
+# 运行产物
+server.log
+*.log
+logs/
+.pid
+
+# 第三方前端产物（版权归原厂，不随仓库分发）
+h5/
+web/vendor.js
+
+# 本地历史版本
+server.mjs.bak-*
+*.bak-*
+
+# 依赖与缓存
+node_modules/
+.DS_Store
