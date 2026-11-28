@@ -91,6 +91,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 |---|---|---|
 | GET | `/health` | 健康检查，含 `tokenExpiresAt` |
 | GET | `/v1/models` | 模型清单（优先上游实时列表） |
+| POST | `/v1/files` | 上传文件到云盘，返回 `fileId`（`{filename, data(base64)}` 或 `{filename, url}`） |
 | POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream` |
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
 | GET/POST | `/setup` | 接收令牌并写回配置（仅回环地址）；TokenCatcher 推的就是这里 |

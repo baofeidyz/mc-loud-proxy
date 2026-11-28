@@ -3418,6 +3418,45 @@ document.getElementById('s').onclick=async()=>{
       return json(res, 200, { ok: true, account: parsed.account, expiresAt: parsed.expiresAt, userId: userId || null });
     }
 
+    // OpenAI 兼容的文件上传：POST /v1/files {filename, data(base64)} 或 {filename, url}
+    // 走云盘知识库上传链路（createFile → PUT → complete），返回可复用的 fileId。
+    if ((p === '/v1/files' || p === '/files') && req.method === 'POST') {
+      const b = await readBody(req);
+      const name = String(b.filename || b.name || 'file.bin');
+      let buf = null;
+      if (b.data) buf = Buffer.from(String(b.data).replace(/^data:[^,]*,/, ''), 'base64');
+      else if (b.url) { try { const r0 = await fetch(String(b.url)); buf = Buffer.from(await r0.arrayBuffer()); } catch (e) { return bad(res, 400, '下载 url 失败: ' + e.message, 'invalid_request_error'); } }
+      if (!buf || !buf.length) return bad(res, 400, '缺少 data(base64) 或 url', 'invalid_request_error');
+      const hash = crypto.createHash('sha256').update(buf).digest('hex');
+      const api = async (path, body) => {
+        const uh = upstreamHeaders(crypto.randomUUID());
+        delete uh.Accept;   // 上传接口返回 JSON，带上 Accept: text/event-stream 会拿到非 JSON
+        const r1 = await fetch(`${CFG.baseUrl}/api/outer/assistant/knowledge/personal/v2${path}`, {
+          method: 'POST', headers: uh,
+          body: JSON.stringify({ userId: CFG.userId, sourceChannel: CFG.sourceChannel, ...body }),
+        });
+        const j = await r1.json().catch(() => null);
+        if (!j || j.success !== true) throw new Error(j?.message || '上传接口失败: ' + path);
+        return j.data;
+      };
+      try {
+        const created = await api('/file/upload/createFile', {
+          name, size: buf.length, contentHashAlgorithm: 'SHA256', contentHash: hash,
+          partInfos: [{ partNumber: 1, partSize: buf.length, contentHash: hash }],
+        });
+        const uploadUrl = created?.partInfos?.[0]?.uploadUrl;
+        if (!uploadUrl) return json(res, 200, { id: created?.fileId || '', object: 'file', bytes: buf.length, filename: name, purpose: b.purpose || 'assistants' });
+        const put = await fetch(uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
+        if (!put.ok) return bad(res, 502, '上传 PUT 失败: ' + put.status, 'upstream_error');
+        const done = await api('/file/upload/complete', { fileId: created.fileId, uploadId: created.uploadId, contentHash: hash, contentHashAlgorithm: 'SHA256' });
+        const id = done.fileId || created.fileId;
+        console.log('[files] 已上传', name, buf.length, 'B →', id);
+        return json(res, 200, { id, object: 'file', bytes: buf.length, filename: name, purpose: b.purpose || 'assistants', created_at: Math.floor(Date.now() / 1000) });
+      } catch (e) {
+        return bad(res, 502, e.message, 'upstream_error');
+      }
+    }
+
     if (p === '/v1/models' || p === '/models') {
       // 优先用上游实时列表（含 defaultMode 标记当前模型），失败则退回内置表
       let upstream = null;
