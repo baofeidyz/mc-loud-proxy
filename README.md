@@ -30,7 +30,9 @@ cp config.example.json config.json
 # 3. 启动（Android 上必须用 bash，见下）
 bash start.sh
 
-# 4. 验证
+# 4. 也可以不开配置文件：手机浏览器打开 http://127.0.0.1:8787/setup 粘贴令牌
+
+# 5. 验证
 curl -s http://127.0.0.1:8787/health
 curl -s http://127.0.0.1:8787/v1/chat/completions \
   -H 'content-type: application/json' \
@@ -66,6 +68,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 | GET | `/v1/models` | 模型清单（优先上游实时列表） |
 | POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream` |
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
+| GET/POST | `/setup` | 本机设置页：粘贴任意文本自动提取令牌并保存（仅回环地址） |
 | POST | `/raw` | 调试：原样打印上游 SSE 并落盘 |
 
 ### 工具调用协议

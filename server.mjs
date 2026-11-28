@@ -3310,6 +3310,60 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // 本地设置页：手机打开 http://127.0.0.1:8787/setup，把抓到的任意文本粘进去即可。
+    // 只允许回环地址访问（同机浏览器），避免局域网内被随意改凭据。
+    if (p === '/setup' && req.method === 'GET') {
+      const html = `<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>mcloud 设置</title>
+<style>
+body{margin:0;padding:18px;font:16px/1.6 -apple-system,"PingFang SC",sans-serif;background:#0f1115;color:#e8eaf0}
+h1{font-size:19px;margin:0 0 6px}p{color:#9aa3b2;font-size:14px}
+textarea{width:100%;min-height:120px;padding:12px;border-radius:12px;border:1px solid #262b36;
+background:#0b0d12;color:#e8eaf0;font:13px/1.5 ui-monospace,Menlo,monospace;resize:vertical}
+button{width:100%;margin-top:12px;padding:14px;border:0;border-radius:12px;background:#4f8cff;color:#fff;font-size:16px;font-weight:600}
+#r{margin-top:14px;font:14px/1.7 ui-monospace,Menlo,monospace}
+.ok{color:#2ecc71}.bad{color:#f0b429}
+</style>
+<h1>粘贴令牌</h1>
+<p>把抓到的内容整段粘进来，多余文字会自动忽略。</p>
+<textarea id="t" placeholder="Basic cGM6MTkx..."></textarea>
+<button id="s">保存</button>
+<div id="r"></div>
+<script>
+document.getElementById('s').onclick=async()=>{
+  const r=document.getElementById('r'); r.textContent='保存中…'; r.className='';
+  try{
+    const res=await fetch('/setup',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({text:document.getElementById('t').value})});
+    const j=await res.json();
+    if(j.ok){r.className='ok';r.textContent='已保存\n账号 '+j.account+'\nuserId '+(j.userId||'未获取')+'\n到期 '+(j.expiresAt||'未知');}
+    else {r.className='bad';r.textContent=j.error?.message||'失败';}
+  }catch(e){r.className='bad';r.textContent='请求失败: '+e.message;}
+};
+</script>`;
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(html);
+    }
+    if (p === '/setup' && req.method === 'POST') {
+      const ip = String(req.socket.remoteAddress || '');
+      const loopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+      if (!loopback && String(req.headers['x-admin-token'] || '').trim() !== CFG.adminToken)
+        return bad(res, 403, '只允许本机访问，或提供 x-admin-token', 'forbidden');
+      const b = await readBody(req);
+      const raw = String(b.text || b.authorization || '');
+      const hit = /Basic\s+[A-Za-z0-9+/=]+/i.exec(raw);
+      const parsed = hit ? parseAuthorization(hit[0]) : null;
+      if (!parsed) return bad(res, 400, '没找到合法的 Basic 令牌，检查是否复制完整', 'invalid_request_error');
+      const auth = hit[0].trim();
+      persistConfig({ authorization: auth, account: parsed.account, realToken: parsed.secret });
+      CFG.authorization = auth; CFG.account = parsed.account; CFG.realToken = parsed.secret;
+      let userId = CFG.userId;
+      if (!userId) { try { userId = await ensureUserId(); } catch {} }
+      console.log('[setup] 已保存 账号', parsed.account, 'userId', userId || '(未获取)');
+      return json(res, 200, { ok: true, account: parsed.account, userId: userId || null, expiresAt: parsed.expiresAt });
+    }
+
     // 令牌接收端点：PC 上的浏览器自动化抓到 Authorization 后推过来，热更新，不用重启。
     // 必须配置 ADMIN_TOKEN 才启用，否则一律拒绝——避免手机暴露在局域网时可被任意改凭据。
     if (p === '/admin/token' && req.method === 'POST') {
