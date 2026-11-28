@@ -624,12 +624,49 @@ const lastGoodBudget = new Map();
 
 
 
+/** 把 OpenAI 的 file / input_file 内容片段解码成文本，供提示词内联。
+ *  支持 data URL（base64 或 urlencoded）与纯文本 file_data。
+ *  非文本类型返回一句占位说明，避免整段丢失。 */
+function filePartToText(part) {
+  const f = part?.file || part?.input_file || {};
+  const name = f.filename || f.name || 'file';
+  let data = f.file_data || f.data || f.content || '';
+  if (typeof data !== 'string') return `[文件 ${name}]（无法解析）`;
+  let text = '';
+  const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(data);
+  if (m) {
+    const isB64 = !!m[2];
+    try {
+      text = isB64 ? Buffer.from(m[3], 'base64').toString('utf8') : decodeURIComponent(m[3]);
+    } catch { text = ''; }
+    const mime = m[1] || '';
+    if (!/^text\/|json|xml|csv|javascript|markdown|x-yaml/i.test(mime) && text.includes('\u0000')) {
+      return `[文件 ${name}]（二进制，${Buffer.from(m[3], 'base64').length} 字节，无法作为文本读取）`;
+    }
+  } else {
+    text = data;
+  }
+  text = String(text || '').replace(/\r\n/g, '\n');
+  const LIMIT = Number(process.env.FILE_TEXT_LIMIT) || 60000;
+  if (text.length > LIMIT) text = text.slice(0, LIMIT) + `\n…（文件过长，已截断，原长 ${text.length} 字符）`;
+  return `[文件 ${name}]\n${text}\n[/文件]`;
+}
+
 function contentToText(c) {
   if (c == null) return '';
   if (typeof c === 'string') return c;
   if (Array.isArray(c))
     return c
-      .map((p) => (typeof p === 'string' ? p : p?.type === 'text' ? p.text || '' : p?.type === 'image_url' ? '[图片]' : ''))
+      .map((p) => {
+        if (typeof p === 'string') return p;
+        if (p?.type === 'text') return p.text || '';
+        if (p?.type === 'image_url') return '[图片]';
+        if (p?.type === 'file' || p?.type === 'input_file') {
+          const f = p.file || p.input_file || {};
+          return `[文件 ${f.filename || f.name || 'file'}]`;
+        }
+        return '';
+      })
       .join('\n');
   if (typeof c === 'object') return JSON.stringify(c);
   return String(c);
@@ -1366,7 +1403,7 @@ function upstreamHeaders(tid) {
   return h;
 }
 
-function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSearch, imageFileIds }) {
+function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSearch, imageFileIds, documents }) {
   return {
     userId: CFG.userId,
     sessionId: sessionId || CFG.sessionId || '',
@@ -1411,10 +1448,16 @@ function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSea
       toolSetting: { imageToolSetting: { enableLlmDescribe: true } },
       // 有图片时：attachmentTypeList[3]=image + fileList 是上游认可的格式
       // （实测 dialogueIdList 不触发图片理解；type[3] 报"文件不存在"说明格式对了但 fileId 无效）
-      attachment: imageFileIds && imageFileIds.length
+      attachment: (imageFileIds && imageFileIds.length) || (documents && documents.length)
         ? {
-            attachmentTypeList: [3],
-            fileList: imageFileIds.map((id) => ({ fileId: id, name: 'image.png' })),
+            attachmentTypeList: [
+              ...(imageFileIds && imageFileIds.length ? [3] : []),
+              ...(documents && documents.length ? [5] : []),
+            ],
+            fileList: [
+              ...(imageFileIds || []).map((id) => ({ fileId: id, name: 'image.png' })),
+              ...(documents || []).map((d) => ({ fileId: d.fileId, name: d.name, size: d.size })),
+            ],
           }
         : {},
     },
@@ -1501,6 +1544,19 @@ function collectImages(messages) {
     const c = msg?.content;
     if (!Array.isArray(c)) continue;
     for (const part of c) {
+      if (part?.type === 'file' || part?.type === 'input_file') {
+        const f = part.file || part.input_file || {};
+        const data = f.file_data || f.data || '';
+        const nm = f.filename || f.name || 'file.txt';
+        const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(String(data));
+        try {
+          const buf = m ? (m[2] ? Buffer.from(m[3], 'base64') : Buffer.from(decodeURIComponent(m[3]), 'utf8'))
+                        : Buffer.from(String(data), 'utf8');
+          const mime = (m && m[1]) || 'text/plain';
+          if (buf.length) out.push({ kind: 'file', name: nm, buf, mime });
+        } catch {}
+        continue;
+      }
       if (part?.type === 'image_url') {
         const raw = part.image_url?.url || part.image_url;
         if (typeof raw !== 'string') continue;
@@ -1718,7 +1774,7 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil(n));
 }
 
-async function openUpstream({ build, model, thinking, webSearch, imageFileIds, budget }) {
+async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget }) {
   let b = Math.max(MIN_BUDGET, Number(budget) || MIN_BUDGET);
   for (let attempt = 0; ; attempt++) {
     // build() 接收一个 sink 对象，buildDialogue 会把系统指令写进 sink.systemPrompt。
@@ -1726,7 +1782,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, b
     // 别的请求的系统提示词，输出「好的，为您生成会话标题：你好」这种带前缀的怪句。
     const sink = {};
     const prompt = build(b, sink);
-    const { resp } = await callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds });
+    const { resp } = await callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents });
     if (CFG.debug) console.log('[sink] sys=' + JSON.stringify((sink.systemPrompt||'').slice(0,60)) + ' dlgLen=' + prompt.length + ' dlgHead=' + JSON.stringify(prompt.slice(0,50)));
     // MCLOUD_DUMP_SYS=1：把这次真正发给上游的系统指令与正文全文落盘，用于逐字核对提示词。
     // 默认关闭：提示词可能含用户内容，不该默认写进日志。
@@ -3799,10 +3855,19 @@ document.getElementById('s').onclick=async()=>{
 
       // 图片：先上传到云盘拿 fileId，上游才认
       let imageFileIds = [];
+      let documents = [];
       const imgs = collectImages(messages);
       if (imgs.length) {
-        for (const it of imgs.slice(0, 4)) {
+        for (const it of imgs.slice(0, 8)) {
           if (it.kind === 'id') { imageFileIds.push(it.id); continue; }
+          if (it.kind === 'file') {
+            try {
+              const up = await uploadBuffer(it.buf, it.name, it.mime);
+              documents.push({ fileId: up.fileId, name: it.name, size: it.buf.length });
+              console.log('[文件] 已上传', it.name, it.buf.length, 'B →', up.fileId);
+            } catch (e) { console.error('[文件] 上传失败:', e.message); }
+            continue;
+          }
           try {
             let up;
             if (it.kind === 'http') {
@@ -3827,13 +3892,13 @@ document.getElementById('s').onclick=async()=>{
           }
         }
         if (!imageFileIds.length) console.log('[图片] 全部上传失败，按纯文本处理');
-        console.log('[图片] 本轮附件 fileIds=' + JSON.stringify(imageFileIds) + ' 来源=' + JSON.stringify(imgs.map(i => i.kind)));
+        console.log('[附件] 图片=' + JSON.stringify(imageFileIds) + ' 文档=' + JSON.stringify(documents.map(d=>d.name)) + ' 来源=' + JSON.stringify(imgs.map(i => i.kind)));
       }
 
       // 开流 + 超长自动降级：openUpstream 会在**尚未向客户端写任何字节**时预读首帧，
       // 命中「文本输入内容已超最大字符限制」就把预算折半重建提示词重试（最多 BUDGET_RETRIES 次）。
       const upRes = await openUpstream({
-        build: buildPrompt, model, thinking, webSearch, imageFileIds, budget,
+        build: buildPrompt, model, thinking, webSearch, imageFileIds, documents, budget,
       });
       if (!upRes.ok) {
         if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error');

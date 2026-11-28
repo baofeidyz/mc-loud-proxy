@@ -166,6 +166,19 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 
 上传链路是个人云盘：`/hcy/file/create` → PUT 到 EOS 预签名地址 → `/hcy/file/complete`，然后以 `attachmentTypeList:[3] + fileList` 附加到对话。
 
+### 文本 / 文档
+
+OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上传到个人云盘，再以文档附件（`attachmentTypeList:[5]`）附加给模型，**由模型直接读取**，不占用提示词预算：
+
+```jsonc
+{"type":"file","file":{
+  "filename":"notes.txt",
+  "file_data":"data:text/plain;base64,5L2g5aW9..."   // 也支持纯文本、urlencoded
+}}
+```
+
+单个文件上限 8 个，超过会被截断。上传失败会记日志，此时模型只看到 `[文件 名称]` 标记。
+
 ---
 
 ## 环境变量（行为开关）
