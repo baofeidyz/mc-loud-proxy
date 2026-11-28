@@ -1455,11 +1455,16 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
     if (!j || j.success !== true) throw new Error(j?.message || `云盘接口失败: ${path}`);
     return j.data;
   };
+  // 上游按文件名去重（不同内容同名会「秒传」成同一个 fileId），
+  // 所以名字必须带内容哈希，否则后面的图会被替换成第一张。
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot) : '';
+  const safeName = 'img_' + sha.slice(0, 12) + ext;
   const created = await api('create', {
     fileRenameMode: 'refuse',
     contentType: mime,
     type: 'file',
-    name,
+    name: safeName,
     size: buf.length,
     contentHashAlgorithm: 'sha256',
     contentHash: sha,
@@ -1477,7 +1482,7 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
       fileId, uploadId: created.uploadId, contentHash: sha, contentHashAlgorithm: 'sha256', size: buf.length,
     });
   }
-  return { fileId, name, size: buf.length, mime, rapid: !uploadUrl };
+  return { fileId, name: safeName, size: buf.length, mime, rapid: !uploadUrl };
 }
 
 async function uploadImage(dataUrl, fileName = 'image.png') {
@@ -3816,12 +3821,13 @@ document.getElementById('s').onclick=async()=>{
               up = await uploadImage(it.url);
             }
             imageFileIds.push(up.fileId);
-            if (CFG.debug) console.log('[图片] 已上传', up.name, up.size, 'B →', up.fileId);
+            console.log('[图片] 已上传', up.name, up.size, 'B →', up.fileId);
           } catch (e) {
             console.error('[图片] 上传失败:', e.message);
           }
         }
         if (!imageFileIds.length) console.log('[图片] 全部上传失败，按纯文本处理');
+        console.log('[图片] 本轮附件 fileIds=' + JSON.stringify(imageFileIds) + ' 来源=' + JSON.stringify(imgs.map(i => i.kind)));
       }
 
       // 开流 + 超长自动降级：openUpstream 会在**尚未向客户端写任何字节**时预读首帧，
