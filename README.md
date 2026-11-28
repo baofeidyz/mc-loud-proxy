@@ -37,7 +37,7 @@ powershell -ExecutionPolicy Bypass -File start.ps1
 start http://127.0.0.1:8787/setup
 ```
 
-**Windows 上更省事的取令牌方式**：不需要书签，浏览器 F12 直接看，或用 `token-refresh/refresh.mjs`（Playwright 自动抓取并推送）。
+**Windows 上的取令牌**：TokenCatcher 只会推到 `127.0.0.1:8787`，代理跑在电脑时用不上。此时打开 `http://127.0.0.1:8787/setup`，从浏览器开发者工具复制 `Authorization` 粘进去即可。
 
 **Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 相关能力——它们依赖 Android 的 `pm`/`am`/`dumpsys`。其余能力不受影响。
 
@@ -57,10 +57,7 @@ cp config.example.json config.json
 # 3. 启动（Android 上必须用 bash，见下）
 bash start.sh
 
-# 4. 取令牌（三选一）
-#    a) 手机装 TokenCatcher.apk，在里面登录一次，自动推送（最省事）
-#    b) 手机浏览器打开 http://127.0.0.1:8787/setup 粘贴令牌
-#    c) 电脑 F12 复制 Authorization，再粘贴到 /setup
+# 4. 取令牌：手机装 tools/token-catcher/TokenCatcher.apk，登录一次，自动写入
 
 # 5. 验证
 curl -s http://127.0.0.1:8787/health
@@ -70,8 +67,6 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 ```
 
 > **Android / Termux**：`/storage/emulated/0` 以 noexec 挂载，`./start.sh` 会 Permission denied，必须 `bash start.sh`。
-
-> **怎么取 `authorization`**：手机浏览器打开 [`docs/get-token.html`](docs/get-token.html)，两个书签脚本，全程手机上完成，不需要电脑和 F12。拿到后只需填这一项。
 
 ## 配置
 
@@ -98,7 +93,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 | GET | `/v1/models` | 模型清单（优先上游实时列表） |
 | POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream` |
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
-| GET/POST | `/setup` | 本机设置页：粘贴任意文本自动提取令牌并保存（仅回环地址） |
+| GET/POST | `/setup` | 接收令牌并写回配置（仅回环地址）；TokenCatcher 推的就是这里 |
 | POST | `/raw` | 调试：原样打印上游 SSE 并落盘 |
 
 ### 工具调用协议
