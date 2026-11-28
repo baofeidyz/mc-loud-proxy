@@ -48,8 +48,9 @@
 <p class="lead">不用电脑、不用 F12。两个书签脚本，任选其一，全程在手机浏览器里完成。</p>
 
 <div class="note">
-  目标：拿到形如 <code>Basic cGM6MTkx...</code> 的一串。拿到后，本项目 <code>config.json</code> 的
-  <code>authorization</code> 字段可以直接填它。
+  目标：拿到形如 <code>Basic cGM6MTkx...</code> 的一串。<br>
+  <b>只需这一项</b>——填进本项目 <code>config.json</code> 的 <code>authorization</code> 就行，
+  手机号和 userId 都会自动补全。
 </div>
 
 <h2>方法一：拦截请求头</h2>
@@ -111,8 +112,8 @@
   <button class="ghost" id="clear">清空</button>
   <div class="out" id="result"></div>
   <p class="note" style="border:0;padding:0">
-    <code>userId</code> 不在令牌里。在浏览器开发者工具或抓包结果里搜 <code>userId</code>，
-    从返回用户信息的接口响应里取；填错会报“userId 和用户域 token 解析出来的 userId 不一致”。
+    <code>userId</code> 不用管。代理启动时会拿令牌向 <code>user-njs</code> 的 <code>getUser</code>
+    换取 <code>userDomainId</code> 并写回配置，失败会在日志里提示。
   </p>
 </div>
 

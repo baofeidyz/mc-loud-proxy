@@ -22,9 +22,10 @@
 # 1. 依赖：Node 18+（Node 26 实测），只需内置模块
 node --version
 
-# 2. 配置
+# 2. 配置：只填一项
 cp config.example.json config.json
-# 填入 account / realToken / userId
+# 打开 config.json，把 authorization 填成你抓到的 "Basic ..." 整串
+# account 从令牌里解析，userId 启动时自动换取并写回 —— 都不用管
 
 # 3. 启动（Android 上必须用 bash，见下）
 bash start.sh
@@ -38,16 +39,16 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 > **Android / Termux**：`/storage/emulated/0` 以 noexec 挂载，`./start.sh` 会 Permission denied，必须 `bash start.sh`。
 
-> **没有电脑怎么取令牌**：用手机浏览器打开 [`docs/get-token.html`](docs/get-token.html)，里面有两个书签脚本，全程在手机上完成，不需要 F12。
+> **怎么取 `authorization`**：手机浏览器打开 [`docs/get-token.html`](docs/get-token.html)，两个书签脚本，全程手机上完成，不需要电脑和 F12。拿到后只需填这一项。
 
 ## 配置
 
 | 字段 | 说明 |
 |---|---|
-| `account` | 手机号 |
-| `realToken` | 网页端 `Authorization` 里的令牌段 |
-| `authorization` | 也可直接给完整 `Basic xxx`，优先于上面两项 |
-| `userId` | 云盘用户 id |
+| `authorization` | **只需这一项**，填完整 `Basic xxx` |
+| `account` | 可选，留空时从令牌里解析 |
+| `realToken` | 可选，留空时从令牌里解析 |
+| `userId` | 可选，留空时用令牌向 `user-njs` 换取并写回 |
 | `baseUrl` | 上游地址，默认 `https://ai.yun.139.com` |
 | `model` | 默认模型 |
 | `port` / `host` | 监听地址，默认 `8787` / `127.0.0.1` |

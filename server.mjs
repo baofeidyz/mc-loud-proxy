@@ -72,6 +72,62 @@ function buildBasic(account, realToken) {
 
 const CFG = loadConfig();
 
+// ---------- 自动补全 userId ----------
+// 用户只需要提供 Authorization；account 能从令牌里解出来，
+// userId 用 user-njs 的 getUser 接口换（实测只凭 Authorization 就能拿到 userDomainId）。
+async function fetchUserIdFromToken(auth) {
+  const r = await fetch('https://user-njs.yun.139.com/user/getUser', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: auth,
+      'x-yun-app-channel': CFG.sourceChannel,
+      'x-yun-client-info': CFG.clientInfo,
+    },
+    body: '{}',
+  });
+  const j = await r.json().catch(() => null);
+  return String(j?.data?.userDomainId || '');
+}
+function persistConfig(patch) {
+  const cfgPath = path.join(__dirname, 'config.json');
+  let f = {};
+  try { f = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch {}
+  Object.assign(f, patch);
+  try {
+    fs.writeFileSync(cfgPath + '.tmp', JSON.stringify(f, null, 2));
+    fs.renameSync(cfgPath + '.tmp', cfgPath);
+    return true;
+  } catch (e) {
+    console.warn('[config] 写回失败:', e.message);
+    return false;
+  }
+}
+let userIdLookup = null;
+async function ensureUserId() {
+  if (CFG.userId || !CFG.authorization) return CFG.userId;
+  if (userIdLookup) return userIdLookup;
+  userIdLookup = (async () => {
+    try {
+      const id = await fetchUserIdFromToken(CFG.authorization);
+      if (id) {
+        CFG.userId = id;
+        persistConfig({ userId: id });
+        console.log('[config] 已自动补全 userId =', id);
+      } else {
+        console.warn('[config] 未能从令牌换到 userId');
+      }
+      return id;
+    } catch (e) {
+      console.warn('[config] userId 自动获取失败:', e.message);
+      return '';
+    } finally {
+      userIdLookup = null;
+    }
+  })();
+  return userIdLookup;
+}
+
 /**
  * 工具循环里的思考策略。
  *
@@ -3277,8 +3333,11 @@ const server = http.createServer(async (req, res) => {
         return bad(res, 500, '写入 config.json 失败: ' + e.message, 'internal_error');
       }
       CFG.authorization = auth; CFG.account = parsed.account; CFG.realToken = parsed.secret;
-      console.log('[admin] Authorization 已更新 账号', parsed.account, '到期', parsed.expiresAt || '未知');
-      return json(res, 200, { ok: true, account: parsed.account, expiresAt: parsed.expiresAt });
+      // userId 不在令牌里，换一次并写回；换不到就保留原值，不阻断令牌更新
+      let userId = CFG.userId;
+      if (!userId) { try { userId = await ensureUserId(); } catch {} }
+      console.log('[admin] Authorization 已更新 账号', parsed.account, '到期', parsed.expiresAt || '未知', 'userId', userId || '(未获取)');
+      return json(res, 200, { ok: true, account: parsed.account, expiresAt: parsed.expiresAt, userId: userId || null });
     }
 
     if (p === '/v1/models' || p === '/models') {
@@ -3414,6 +3473,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if ((p === '/v1/chat/completions' || p === '/chat/completions') && req.method === 'POST') {
+      if (!CFG.userId) await ensureUserId();
       const body = await readBody(req);
       let messages = body.messages || (body.prompt ? [{ role: 'user', content: body.prompt }] : []);
       if (!messages.length) return bad(res, 400, 'messages is required');
@@ -4006,6 +4066,8 @@ function isAuth(req) {
 
 // 启动即同步一次模型清单；失败不影响服务，后续请求会再试。
 refreshUpstreamModels(true).catch(() => {});
+// 启动时若只给了 Authorization，自动补齐 userId（不阻塞监听）
+ensureUserId().catch(() => {});
 server.listen(CFG.port, CFG.host, () => {
   console.log(`mcloud-ai-proxy v2 on http://${CFG.host}:${CFG.port}`);
   console.log(`  auth  : ${CFG.authorization ? '已配置' : '❌ 缺 account/realToken'}`);
