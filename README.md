@@ -270,6 +270,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 | `MODELS_CACHE_TTL_MS` | `60000` | `/v1/models` 上游列表/目录的缓存时长（`refreshUpstreamModels(force)` 会绕过） |
 | `MODELS_BODY_TTL_MS` | `60000` | `/v1/models` 最终响应体的缓存时长（省掉组装+序列化的 43ms） |
 | `MAX_INFLIGHT` | `8` | 同时在处理的上游请求上限，超出排队 |
+| `REPEAT_CALL_LIMIT` | `3` | 同一工具 + 同一参数（键顺序无关）在同一任务内出现到第 N 次时**直接拦下**，防止长任务反复读同一个文件 |
 | `MAX_QUEUE` | `32` | 排队上限，队满直接返回 429 |
 | `MODEL_VERIFY_TTL_MS` | `300000` | 模型核对周期（核对接了缓存，开销已很小） |
 | `UPSTREAM_TIMEOUT_MS` | `300000` | 对话请求整轮超时；客户端断开时也会立即中止上游 |
@@ -289,6 +290,8 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 - **模型受账号白名单限制**：`/v1/models` 里列出的模型不一定都能切，切换失败会明确报错而不是静默降级。
 - **令牌会过期**：通常几周，到期用 TokenCatcher 重新登录一次即可。
 - **上下文窗口小**：部分模型仅 9000 字符，工具清单会占用可观预算，工具多时会被压缩成索引形式。
+- **失忆循环防治**：长任务里模型容易反复读取同一文件。三重防线——规则层禁止重复、账本把重复项单列且不截断、硬拦截 `REPEAT_CALL_LIMIT`（默认 3，超限直接拦下并提示）。
+- **工具批次不合法时不再掐断任务**：连续纠正失败会**降级为不带工具的文字回答**（说明已完成/障碍/下一步），而不是回一句"本批未执行"就结束。
 - **失败不再伪装成正常结束**：上游中断/超时时，流式响应会发一个结构化 `error` 帧（`code: upstream_timeout` / `upstream_stream_error`）再 `[DONE]`，不再把 `[proxy error]` 写进正文、也不再补 `finish_reason: stop`；非流式直接返回 502/504。
 - **并发闸门**：超过 `MAX_INFLIGHT` 的请求排队，队满（`MAX_QUEUE`）返回 429 `rate_limit_error`，避免上游变慢时把进程拖垮。
 - **进程级兜底**：`uncaughtException` / `unhandledRejection` / `server.on('error')` 会记录并以退出码 1 退出，交给 `start.sh` 重新拉起——比带坏状态继续服务安全，但需要你有重启手段（Termux 可用 `while true; do bash start.sh; sleep 2; done` 之类守护）。
