@@ -78,6 +78,10 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 
 **Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 系列——它们依赖 Android 的 `pm` / `am` / `dumpsys`。其余能力不受影响。
 
+> `open_app` 的中文名解析依赖 `app-label.mjs`（解析 APK 里的 AndroidManifest / resources.arsc）。
+> 少了这个文件会退化成"只认包名"，表现为「找不到应用」。启动 Activity 也是从 APK 的
+> `<activity>` + MAIN/LAUNCHER 解析出来的——`am start -p <pkg>` 在 Termux 上必然失败，必须用 `-n`。
+
 ---
 
 ## 特性
@@ -267,7 +271,8 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 ## 目录结构
 
 ```
-server.mjs                  主程序（单文件，约 4500 行，零 npm 依赖）
+server.mjs                  主程序（单文件，约 4900 行，零 npm 依赖）
+app-label.mjs               APK 解析（中文应用名 / 启动 Activity），open_app 依赖它
 start.sh                    Android/Termux 启动脚本
 start.ps1 / start.cmd       Windows 启动脚本
 config.example.json         配置模板
