@@ -3585,7 +3585,8 @@ const server = http.createServer(async (req, res) => {
       console.log(`[req] ${req.method} ${p} ua=${JSON.stringify((req.headers['user-agent'] || '').slice(0, 60))} auth=${req.headers.authorization ? 'y' : 'n'} from=${req.socket.remoteAddress || '?'}`);
     }
 
-    if (p === '/' || p === '/health') {
+    // 只响应 GET/HEAD：POST / 要留给下面的对话别名（ChatBox 把用户填的 host 原样当端点）
+    if ((p === '/' || p === '/health') && (req.method === 'GET' || req.method === 'HEAD')) {
       return json(res, 200, {
         ok: true,
         service: 'mcloud-ai-proxy',
@@ -3865,7 +3866,11 @@ document.getElementById('s').onclick=async()=>{
       return res.end(`\n\n[captured -> ${file}]\n`);
     }
 
-    if ((p === '/v1/chat/completions' || p === '/chat/completions') && req.method === 'POST') {
+    // 【2026-11-29】ChatBox 的「自定义 host」模式把用户填的地址**原样**当对话端点：
+    // 填 `http://127.0.0.1:8787/v1` 就 POST /v1，填到根就 POST /。原来只认
+    // /v1/chat/completions，于是直接 404，客户端报「连接 host 失败 / 请检查 API 设置」。
+    // 这里把 /v1 与 / 也当日志兼容别名（路径规范化已把 /v1/v1 合回 /v1）。
+    if ((p === '/v1/chat/completions' || p === '/chat/completions' || p === '/v1' || p === '/') && req.method === 'POST') {
       if (!CFG.userId) await ensureUserId();
       const body = await readBody(req);
       let messages = body.messages || (body.prompt ? [{ role: 'user', content: body.prompt }] : []);
