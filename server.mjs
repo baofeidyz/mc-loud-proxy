@@ -5080,6 +5080,7 @@ server.on('error', (e) => {
 server.listen(CFG.port, CFG.host, () => {
   console.log(`mcloud-ai-proxy v2 on http://${CFG.host}:${CFG.port}`);
   console.log(`  auth  : ${CFG.authorization ? '已配置' : '❌ 缺 account/realToken'}`);
+  console.log('  notice: 本程序仅用于本人账号的协议转换，不含绕过鉴权功能；请遵守上游服务条款（见 DISCLAIMER.md）');
   console.log(`  userId: ${CFG.userId || '❌ 未配置'}`);
   console.log(`  base  : ${CFG.baseUrl}`);
   console.log(`  model : ${CFG.model}`);
