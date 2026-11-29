@@ -3583,7 +3583,7 @@ const server = http.createServer(async (req, res) => {
     //   /health 放行（探活不需要密钥，但不含任何凭据）；/setup 与 /admin/token 各自另有
     //   回环 / x-admin-token 保护，不叠加 apiKey，避免把取令牌链路卡死。
     // 需要"全路由都要密钥"的老行为时设 AUTH_ALL=1。
-    if (CFG.apiKey && needsApiKey(p, req.method) && !isAuth(req))
+    if (CFG.apiKey && needsApiKey(p, req.method) && !isAuth(req) && !(AUTH_LOOPBACK_EXEMPT && isLoopback(req)))
       return bad(res, 401, 'invalid proxy api key', 'authentication_error');
 
     // 【访问日志】只记一行：方法、路径、UA 前 60 字、是否带 Authorization、来源地址。
@@ -3602,6 +3602,7 @@ const server = http.createServer(async (req, res) => {
         authorizationConfigured: !!CFG.authorization,
         apiKeyConfigured: !!CFG.apiKey,
         authScope: CFG.apiKey ? (AUTH_ALL ? 'all' : 'openai-only') : 'off',
+        authLoopbackExempt: AUTH_LOOPBACK_EXEMPT,
         tokenExpiresAt: parseAuthorization(CFG.authorization)?.expiresAt || null,
         userIdConfigured: !!CFG.userId,
         baseUrl: CFG.baseUrl,
@@ -4540,6 +4541,16 @@ const cors = () => ({
 });
 
 const AUTH_ALL = process.env.AUTH_ALL === '1';
+/**
+ * 回环豁免（默认开）：来自 127.0.0.1 / ::1 的请求不需要 apiKey。
+ *
+ * 【为什么】代理常与客户端同机（DSH、ChatBox、Kelivo、TokenCatcher 都连 127.0.0.1）。
+ * 如果本机也强制要密钥，一旦启用鉴权，它们会同时 401 —— 而启用鉴权的动机通常是
+ * 「端口绑了 0.0.0.0，怕局域网/公网进来」，威胁并不来自本机进程。
+ * 所以默认只对**非回环来源**要密钥；要连本机也强制校验时设 AUTH_LOOPBACK_EXEMPT=0。
+ */
+const AUTH_LOOPBACK_EXEMPT = process.env.AUTH_LOOPBACK_EXEMPT !== '0';
+
 /** 这个路由要不要 apiKey。见入口处的注释。 */
 function needsApiKey(p, method) {
   if (AUTH_ALL) return true;
@@ -4547,6 +4558,12 @@ function needsApiKey(p, method) {
   if (p === '/') return method === 'POST';          // POST / 是对话别名；GET / 是健康页
   if (p === '/v1' || p === '/models' || p === '/files' || p === '/raw') return true;
   return p.startsWith('/v1/') || p === '/chat/completions';
+}
+
+/** 请求是否来自本机回环地址。 */
+function isLoopback(req) {
+  const ip = String(req.socket.remoteAddress || '');
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 }
 
 function isAuth(req) {
