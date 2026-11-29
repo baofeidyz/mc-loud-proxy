@@ -155,6 +155,23 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 {"role":"tool","tool_call_id":"call_xxx","name":"read","content":"文件内容"}
 ```
 
+> 完整实现说明（时序、清单压缩、解析兼容、执行归属、多轮与预算）见 [docs/tool-calling.md](docs/tool-calling.md)。
+
+#### 工具是怎么实现的（内部机制）
+
+上游没有原生 `tools`，所以整条链路是"提示词 + 标记 + 代理解析"：
+
+| 环节 | 做法 |
+|---|---|
+| 清单注入 | 客户端传来的 `tools` 会被写进提示词，包含名称、参数名与 JSON Schema；预算不足时降级成 `名称(参数*)` 索引，必要时再展开高频工具 |
+| 模型输出 | 要求模型只输出 `<tool_call>{"name":"x","arguments":{…}}</tool_call>`，可连续多个；同时兼容 DeepSeek 原生 DSML 与裸 JSON 对象 |
+| 解析与校验 | 按客户端声明的 Schema 校验 required/type/enum；缺必填字段**要求模型重出**，不替它猜 |
+| 执行归属 | 9 个内置工具：`open_app`、`list_apps`、`web_search`（手机/网络类，代理自己执行）；`bash`、`run_cmd`、`read_file`、`write_file`、`list_dir`、`inspect_jar`（若客户端也声明了同名工具，**优先交给客户端**，避免抢活）。`DELEGATE_TOOLS=0` 可强制全部由代理执行 |
+| 结果回灌 | 客户端用 `role:"tool"` 回传，代理拼回上下文继续问，最多 `MAX_TOOL_ROUNDS`（默认 20）轮 |
+| 标记清洗 | 正文里残留的 `<tool_call>` / DSML 片段会被剥掉，不会漏给用户 |
+
+工具调用的结果会计入「进度账本」，下一轮以 `[本任务已返回结果的调用]` 形式贴在任务下方——这段只进提示词，不出现在给用户的正文里。
+
 ### 图片与文件
 
 三种方式任选：
