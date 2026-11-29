@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mcloud-ai-proxy 启动脚本
+# local-ai-relay 启动脚本
 #
 # Android 上 /storage/emulated/0 以 noexec 挂载，脚本不能直接执行，
 # 但 `node server.mjs` 可以（node 只把文件当参数读）。所以用：

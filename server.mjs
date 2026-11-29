@@ -521,8 +521,8 @@ const json = (res, code, obj) => {
   });
   res.end(b);
 };
-const bad = (res, code, msg, type = 'invalid_request_error') =>
-  json(res, code, { error: { message: msg, type, code } });
+const bad = (res, status, msg, type = 'invalid_request_error', code = null) =>
+  json(res, status, { error: { message: msg, type, code: code || status } });
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -1462,6 +1462,26 @@ function buildDialogue(messages, tools, { showTools = true, budget, machineTask 
 const TIMEOUT_CHAT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 300000);
 const TIMEOUT_UPLOAD_MS = Number(process.env.UPLOAD_TIMEOUT_MS || 120000);
 const TIMEOUT_API_MS = Number(process.env.API_TIMEOUT_MS || 15000);
+/**
+ * 上游连接层失败（DNS/TLS/连接被掐）与业务错误的区分。
+ * 典型：开了 VPN/代理后 ai.yun.139.com 的 TLS 被切断，fetch 抛
+ * "fetch failed / Client network socket disconnected before secure TLS connection was established"。
+ * 这类不是代码 bug，不该报 500 internal_error，否则排查时会一直往代码上想。
+ */
+function isNetworkError(e) {
+  const parts = [
+    e && e.message, e && e.code,
+    e && e.cause && e.cause.message, e && e.cause && e.cause.code,
+  ].filter(Boolean).join(' ');
+  return /fetch failed|ENOTFOUND|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|socket disconnected|secure TLS|self.signed|certificate/i.test(parts);
+}
+
+function networkErrorHint(e) {
+  const cause = (e && e.cause && (e.cause.message || e.cause.code)) || (e && e.message) || '未知网络错误';
+  return `无法连接上游（${String(cause).slice(0, 120)}）。本地代理本身是正常的；`
+    + '请检查网络，若开着 VPN/代理，把它对 ai.yun.139.com 设置为直连或分流。';
+}
+
 function withTimeout(ms) {
   try { return AbortSignal.timeout(ms); } catch { return undefined; }
 }
@@ -2209,9 +2229,17 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
     }
     const send = () => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm, signal: clientSignal });
     // 首个尝试：锁住"确保模型 → 发出去"，避免并发请求在这中间把账号级模型/思考改掉
-    const { resp } = (attempt === 0 && typeof ensureModel === 'function')
-      ? await withModelLock(async () => { try { await ensureModel(); } catch {} return send(); })
-      : await send();
+    let resp;
+    try {
+      ({ resp } = (attempt === 0 && typeof ensureModel === 'function')
+        ? await withModelLock(async () => { try { await ensureModel(); } catch {} return send(); })
+        : await send());
+    } catch (e) {
+      if (isNetworkError(e)) {
+        return { ok: false, status: 502, code: 'upstream_unreachable', msg: networkErrorHint(e) };
+      }
+      throw e;
+    }
     if (CFG.debug) console.log('[sink] sys=' + JSON.stringify((sink.systemPrompt||'').slice(0,60)) + ' dlgLen=' + prompt.length + ' dlgHead=' + JSON.stringify(prompt.slice(0,50)));
     // MCLOUD_DUMP_SYS=1：把这次真正发给上游的系统指令与正文全文落盘，用于逐字核对提示词。
     // 默认关闭：提示词可能含用户内容，不该默认写进日志。
@@ -4599,8 +4627,8 @@ document.getElementById('s').onclick=async()=>{
         ensureModel: ensureModelForSend,
       });
       if (!upRes.ok) {
-        if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error');
-        return sseError(res, upRes.msg, model, id, created);
+        if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error', upRes.code || null);
+        return sseError(res, upRes.msg, model, id, created, upRes.code || 'upstream_error');
       }
       budget = upRes.budget;   // 降级后的预算要传给后续工具轮次
       dlog('upstream ok, budget', budget, 'pre', (upRes.pre || '').length);
@@ -4956,6 +4984,8 @@ document.getElementById('s').onclick=async()=>{
     console.error('[error]', e);
     if (res.headersSent) {
       try { res.end(); } catch {}
+    } else if (isNetworkError(e)) {
+      bad(res, 502, networkErrorHint(e), 'upstream_unreachable');
     } else bad(res, 500, e.message || 'internal error', 'internal_error');
   }
 });

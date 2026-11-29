@@ -1,4 +1,4 @@
-# mcloud-ai-proxy
+# local-ai-relay
 
 把中国移动云盘内置的 AI（灵犀）包装成 **OpenAI 兼容接口**，让 Deepseek harness、Kelivo、ChatBox、自研 App、Agent 框架等任意客户端都能像调用 `/v1/chat/completions` 一样使用它。
 
@@ -285,7 +285,7 @@ tools/token-catcher/        取令牌用的 WebView 壳（APK + 源码 + build.s
 
 Release 页提供两个附件：
 
-- `mcloud-ai-proxy-source.zip` — 全部源码
+- `local-ai-relay-source.zip` — 全部源码
 - `TokenCatcher.apk` — 手机端取令牌工具
 
 解压后 `bash start.sh` 即可，无需 clone。

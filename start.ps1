@@ -1,4 +1,4 @@
-# mcloud-ai-proxy — Windows 启动脚本
+# local-ai-relay — Windows 启动脚本
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File start.ps1          启动
 #   powershell -ExecutionPolicy Bypass -File start.ps1 stop     停止
