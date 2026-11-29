@@ -152,6 +152,17 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 
 > **想自己搭一个类似的？** 见 [docs/approach.md](docs/approach.md)：路线选择、会后悔的决策、上游隐藏行为、客户端隐式契约、测试与排期。
 
+### 实时观察它在干什么
+
+```bash
+bash tools/watch-live.sh                    # 默认看 /storage/emulated/0/mcloud-ai-proxy/server.log
+bash tools/watch-live.sh /path/to/server.log
+```
+
+给每行加本地时间前缀，并标记关键事件：`>  [chat]` 请求参数、`·  [stream] end` 流式收尾（帧数/首帧/总耗时/是否中断）、`!! [abort]` 客户端提前断开、`** [fatal]/[error]` 异常。
+
+排查"界面没显示"时看两行就够：有 `[stream] end ... aborted=no` 说明我们已经发完、问题在客户端渲染；出现 `[abort]` 是客户端先走了。
+
 ### 工具调用协议
 
 客户端正常传 `tools` 即可。代理把清单写进提示词，要求模型输出：
