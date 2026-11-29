@@ -139,6 +139,8 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
 | POST | `/raw` | 调试：原样打印上游 SSE 并落盘 |
 
+> **想自己搭一个类似的？** 见 [docs/approach.md](docs/approach.md)：路线选择、会后悔的决策、上游隐藏行为、客户端隐式契约、测试与排期。
+
 ### 工具调用协议
 
 客户端正常传 `tools` 即可。代理把清单写进提示词，要求模型输出：
