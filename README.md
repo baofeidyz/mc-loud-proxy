@@ -40,7 +40,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 ## 取令牌
 
-云盘 AI 接口需要 `Authorization: Basic base64("pc:手机号:令牌")`，而令牌只出现在登录响应里一次。
+云盘 AI 接口需要 `Authorization: Basic base64("<前缀>:手机号:令牌")`，令牌只出现在登录响应里一次。前缀 `mobile:`（本代理自己生成时用它）与 `pc:` 实测都可用；`/setup` 粘整串时两种前缀都认。
 
 ### 推荐：TokenCatcher（手机，全自动）
 
@@ -92,7 +92,7 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 | **图片理解** | 上传走个人云盘，`image_url` 支持 `data:` / 裸 base64 / `http(s)` / `mcloud:<fileId>` |
 | **附件按轮** | 附件只随当前轮上传，历史图片不再每轮重传；追问历史图片时自动补最近一张 |
 | **思考档位** | `reasoning_effort` 不是 `off` 就请求思考，不按问题长短或关键词猜 |
-| **文件上传** | `POST /v1/files` 上传后返回可复用的 `fileId` |
+| **文件上传** | `POST /v1/files` 上传后返回 `id`（即云盘 `fileId`），可在 `image_url` 里用 `mcloud:<id>` 复用 |
 | **身份覆盖** | 上游默认自称「中国移动云盘 AI 助手/灵犀」，可覆盖为实际模型名 |
 | **进度汇总** | 按工具调用账本自动汇总「已完成 / 现在」，插在任务下方，**不显示在正文里** |
 | **令牌热更新** | `POST /admin/token` 推送新令牌，写回配置并立即生效，不用重启 |
@@ -113,12 +113,12 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 | `baseUrl` | 上游地址，默认 `https://ai.yun.139.com` |
 | `model` | 默认模型，默认 `huoshan_deepseek_v4_1_flash` |
 | `port` / `host` | 监听地址，默认 `8787` / `127.0.0.1` |
-| `apiKey` | 设置后 `/v1` 需要 `Authorization: Bearer <apiKey>` |
+| `apiKey` | 设置后**所有路由**都要带 `Authorization: Bearer <apiKey>`（含 `/health`、`/v1/models`、`/setup`，是请求入口统一校验，不是只护 `/v1`） |
 | `adminToken` | 设置后启用 `POST /admin/token` 与 `/setup` 的跨机访问 |
 | `sourceChannel` | 上游渠道号，默认 `101` |
 | `debug` | 打印请求体、对话与上游模型 |
 
-环境变量优先于配置文件：`MCLOUD_ACCOUNT`、`MCLOUD_REAL_TOKEN`、`MCLOUD_AUTHORIZATION`、`MCLOUD_USER_ID`、`MCLOUD_MODEL`、`PORT`、`HOST`、`PROXY_KEY`、`ADMIN_TOKEN`。
+环境变量优先于配置文件：`MCLOUD_ACCOUNT`、`MCLOUD_REAL_TOKEN`、`MCLOUD_AUTHORIZATION`、`MCLOUD_USER_ID`、`MCLOUD_MODEL`、`MCLOUD_AI_BASE`（上游基址）、`PORT`、`HOST`、`PROXY_KEY`、`ADMIN_TOKEN`。
 
 ---
 
@@ -130,7 +130,7 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 | GET | `/v1/models` | 模型清单（优先上游实时列表） |
 | POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream`、`reasoning_effort` |
 | POST | `/v1/files` | 上传文件，返回 `fileId` |
-| GET/POST | `/setup` | 接收令牌并写回配置（默认仅回环地址） |
+| GET/POST | `/setup` | 接收令牌并写回配置（POST 默认仅回环地址，跨机需 `x-admin-token`；设了 `apiKey` 时本机请求也要带 Bearer） |
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
 | POST | `/raw` | 调试：原样打印上游 SSE 并落盘 |
 
@@ -183,7 +183,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 }}
 ```
 
-单个文件上限 8 个，超过会被截断。上传失败会记日志，此时模型只看到 `[文件 名称]` 标记。
+单轮附件合计上限 8 个（图片与文件共用这个额度），超出部分会被静默截断。上传失败会记日志，此时模型只看到 `[文件 名称]` 标记。
 
 ---
 
@@ -198,7 +198,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 | `MAX_TOOL_ROUNDS` | `20` | 内部工具执行最大轮次 |
 | `MCLOUD_DUMP_SYS` | 关 | `1` 时把完整系统指令与正文落盘，便于核对提示词 |
 | `MODS_DIRS` | 见代码 | 额外扫描的 mods 目录（冒号分隔） |
-| `THINK_POLICY` | `auto` | `off` 时全局强制关闭思考；`auto` 跟随 `reasoning_effort` |
+| `THINK_POLICY` | `auto` | `off` = 全局强制关闭（忽略请求档位）；`auto`（默认）与 `always` 等价：只要 `reasoning_effort` 不是 `off` 就请求思考，不再按问题长短猜 |
 | `IMAGE_LAST_TURN_ONLY` | `1` | `0` 退回旧行为：历史图片每轮都重传 |
 | `UPLOAD_CACHE_TTL_MS` | `21600000` | 上传结果（按内容 sha256）缓存时长，6 小时 |
 | `INTENT_CARD_RETRIES` | `2` | 上游返回意图卡片时的重试次数 |
@@ -228,7 +228,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 ## 目录结构
 
 ```
-server.mjs                  主程序（单文件，约 4000 行，零 npm 依赖）
+server.mjs                  主程序（单文件，约 4500 行，零 npm 依赖）
 start.sh                    Android/Termux 启动脚本
 start.ps1 / start.cmd       Windows 启动脚本
 config.example.json         配置模板
