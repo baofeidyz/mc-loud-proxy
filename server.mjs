@@ -155,11 +155,10 @@ const TOOL_LOOP_THINKING = process.env.TOOL_LOOP_THINKING !== '0';
  * 一旦打开，qwen3.7-Plus 会自己决定思考多久，简单问题也能想很久。
  * 所以"减少过度思考"只能靠**在什么轮次打开**来控制，不能靠降档。
  *
- * auto（默认）：只在看起来真需要推理的轮次开思考
- *   —— 命中代码/排查/设计/为什么/方案 等信号，或要求里带 reasoning_effort 显式档位。
- *   闲聊、"打开微信"、"读一下这个文件"这类直接动作不再空想。
- * always：旧行为，全程跟随调用方（推理最强，但最容易"雷霆大思考"）
- * off   ：全程不开（最快，代码类任务质量会掉）
+ * 【2026-11-29 用户更正】不再按内容猜"值不值得想"——"短问题不思考"这个前提是错的。
+ * 现在的语义只剩开关：
+ *   档位 off（或 THINK_POLICY=off）→ 关；其余任何档位 / 未指定 → 开。
+ * THINK_POLICY=off 仍然保留为全局强制关闭（调试与省额度用）。
  * 用 THINK_POLICY 覆盖。
  */
 const THINK_POLICY = (process.env.THINK_POLICY || 'auto').toLowerCase();
@@ -192,24 +191,26 @@ function looksReasoningHeavy(text) {
 }
 /** 决定某一轮是否向上游索要思考过程。
  *
- *  【2026-11-15 用户拍板】显式选档优先：用户选了 high/xhigh 就是明确意图，一律尊重，
- *  不再用"这句话看起来值不值得想"去覆盖它（否则自测的 `1+1` 也会被跳过，等于无视用户选择）。
- *  auto 只负责回答"用户没选档时该不该想"。
+ *  【2026-11-29 用户更正：删掉"短问题不思考"的启发式】
+ *  原实现里有两条按内容猜的闸：
+ *    ① 显式档位 → 尊重档位（这部分本来就是对的）；
+ *    ② 未指定档位 → looksReasoningHeavy(text) 按关键词猜"值不值得想"。
+ *  用户的判断是：**不存在"短问题不思考"这回事**，只要思考强度高于 off，
+ *  就一定会思考；用问题长短/关键词去关掉思考是错的。
+ *  （实测反证：`3 的平方加 4 的平方` + high 时上游 reasoning 为 0，
+ *   而同一档位的长问题有 1625 字——但那是**上游模型自适应跳过的结果**，
+ *   不能由代理再叠一层猜测，否则一旦上游改行为就双重否决。）
+ *
+ *  现在只有两个开关来源：
+ *    - 档位是 off，或 THINK_POLICY=off → 关；
+ *    - 其余一切（high/low/medium/max/xhigh/未指定）→ 开。
+ *  requested/text 保留在签名里只为兼容既有调用点，不再参与判断。
  */
 function decideThinking(requested, text, explicitLevel) {
   if (THINK_POLICY === 'off') return false;
-  if (THINK_POLICY === 'always') return !!requested;
-  // 【2026-11-20 用户定调】上游只有布尔开关（App 前端包确认无任何强度字段），
-  // 所以代理只提供「开/关」两档：显式 off 必须严格关闭，不能再掉进 auto 猜测，
-  // 否则用户选了关闭却仍可能收到思考。非 off 的任意值（high/low/medium/max）一律视为开。
-  const lv = explicitLevel == null ? '' : String(explicitLevel).toLowerCase();
+  const lv = explicitLevel == null ? '' : String(explicitLevel).toLowerCase().trim();
   if (lv === 'off') return false;
-  if (lv) return !!requested;
-  // 未指定档位（DSH 的 Default）→ 这才是 auto 该发挥作用的地方：
-  // 按内容判断，值得推理的（代码/排查/设计）就开思考，闲聊直接答。
-  // 注意不能写成 `if (!requested) return false`——那样未指定档位就永远不思考，
-  // auto 等于失效（实测：'这段代码为什么报错' 得不到任何思考）。
-  return looksReasoningHeavy(text);
+  return true;
 }
 
 /**
@@ -1415,7 +1416,7 @@ function upstreamHeaders(tid) {
   return h;
 }
 
-function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSearch, imageFileIds, documents }) {
+function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSearch, imageFileIds, documents, forceLlm }) {
   return {
     userId: CFG.userId,
     sessionId: sessionId || CFG.sessionId || '',
@@ -1432,7 +1433,11 @@ function buildPayload({ prompt, systemPrompt, model, sessionId, thinking, webSea
       // "要深度且要精炼"的短指令才既快又好。空字符串时行为与以前完全一致。
       prompt: systemPrompt || '',
       inputTime: localIso(),
-      enableForceLlm: false,
+      // 【2026-11-29】enableForceLlm=true 会绕过上游的「功能/技能」前置路由，直接进模型。
+      // 实测：命中「AI相机」卡片的 78 次请求，带上它之后 0 卡片、78/78 有正文，
+      // 且能力不掉（联网搜索照常带引用、带图仍能准确描述棋盘格、没图时会诚实说没收到图）。
+      // 默认 false，只在卡片重试的第二次才打开，避免改变正常请求的行为。
+      enableForceLlm: !!forceLlm,
       // 【2026-11-15 重要修正：不要覆盖账号级搜索设置】
       //
       // 原来这里写死 `enableForceNetworkSearch: !!webSearch`，而 webSearch 来自
@@ -1492,6 +1497,37 @@ async function callUpstream(opts) {
 
 // ---------- 图片上传 ----------
 /**
+ * 上传结果缓存（按内容 sha256）。
+ *
+ * 【为什么需要】同一份内容会反复走到 uploadBuffer：
+ *   ① 一轮对话里多次工具调用会重复进入 chat 处理；
+ *   ② 用户反复发同一张图；
+ *   ③ 其它客户端把历史附件每轮重发。
+ * 每次都要走 create → PUT → complete 三次往返，既慢又在云盘里堆同名文件
+ *（上游按文件名去重，所以复用同一 fileId 是安全的）。
+ */
+const UPLOAD_CACHE = new Map();          // sha256 → {fileId,name,size,mime,at}
+const UPLOAD_CACHE_TTL = Number(process.env.UPLOAD_CACHE_TTL_MS || 6 * 3600 * 1000);
+const UPLOAD_CACHE_MAX = 200;
+function uploadCacheGet(sha) {
+  const hit = UPLOAD_CACHE.get(sha);
+  if (!hit) return null;
+  if (Date.now() - hit.at > UPLOAD_CACHE_TTL) { UPLOAD_CACHE.delete(sha); return null; }
+  hit.at = Date.now();
+  return { ...hit, cached: true };
+}
+function uploadCacheSet(sha, v) {
+  if (UPLOAD_CACHE.size >= UPLOAD_CACHE_MAX) {
+    let oldestKey = null, oldestAt = Infinity;
+    for (const [k, x] of UPLOAD_CACHE) if (x.at < oldestAt) { oldestAt = x.at; oldestKey = k; }
+    if (oldestKey) UPLOAD_CACHE.delete(oldestKey);
+  }
+  const stored = { ...v, at: Date.now() };
+  UPLOAD_CACHE.set(sha, stored);
+  return stored;
+}
+
+/**
  * 云盘三步上传：createFile → PUT(uploadUrl) → complete
  * 成功后返回 fileId，可放进 attachment.dialogueIdList 或 imageList。
  */
@@ -1499,6 +1535,8 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
   // 个人云盘上传链路（create → PUT → complete）。
   // 聊天附件只认个人云盘域的 fileId，知识库 fileId 会报 10022023「文件(目录)已经不存在」。
   const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  const hit = uploadCacheGet(sha);
+  if (hit) return hit;                     // 同内容已传过 → 直接复用 fileId
   const H = upstreamHeaders(crypto.randomUUID());
   delete H.Accept;                 // 上传接口返回 JSON，不能带 Accept: text/event-stream
   H['x-yun-api-version'] = 'v1';
@@ -1537,7 +1575,7 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
       fileId, uploadId: created.uploadId, contentHash: sha, contentHashAlgorithm: 'sha256', size: buf.length,
     });
   }
-  return { fileId, name: safeName, size: buf.length, mime, rapid: !uploadUrl };
+  return uploadCacheSet(sha, { fileId, name: safeName, size: buf.length, mime, rapid: !uploadUrl });
 }
 
 async function uploadImage(dataUrl, fileName = 'image.png') {
@@ -1549,10 +1587,52 @@ async function uploadImage(dataUrl, fileName = 'image.png') {
   return uploadBuffer(buf, fileName || `image.${ext}`, mime);
 }
 
-/** 从 OpenAI messages 里收集图片 data URL */
-function collectImages(messages) {
+/**
+ * 当前轮从哪条消息开始（最后一条 assistant 之后）。
+ *
+ * 用来区分「本轮新附件」和「历史里早就发过的附件」。不按"最后一条 user"切，
+ * 是因为客户端会在真实提问之后再追加一条 user 角色的 system-reminder，
+ * 按最后一条 user 切会把真正的图片消息切掉。
+ */
+function currentTurnStart(messages) {
+  const list = messages || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.role === 'assistant') return i + 1;
+  }
+  return 0;
+}
+
+/**
+ * 「这一轮在追问之前发的图」的判定。
+ *
+ * 【为什么需要】上游有个很强的内置行为（2026-11-29 实测）：
+ * 只要请求**没有附件**、而用户的话里提到图的指示词，它就回一句
+ * 「为您推荐以下功能」（实测正文恰好 8 字，无 reasoning），根本不回答问题。
+ * 所以纯文本轮一律不带附件的同时，追问图片的轮次必须把历史图片补上，
+ * 否则用户会看到那句莫名其妙的推荐文案。
+ *
+ * 正则刻意收紧，只认「指示词 + 图类词」的组合：
+ *   这张图 / 那张图 / 该图 / 图中 / 图里 / 上面那张图 / 刚才的照片 / 之前的截图
+ * 不匹配「画个流程图」「图片压缩怎么做」这类把图当名词用的句子。
+ */
+const IMAGE_FOLLOWUP_RE = /(这|那|该|此)(张|幅|个)?(图|照片|截图|画面)|(图|照片|截图|画面)(里|中|上)|上面(那|这)?(张|幅)?(图|照片|截图)|刚才(那|这)?(张|幅)?(图|照片|截图)|之前(那|这)?(张|幅)?(图|照片|截图)/;
+
+/**
+ * 从 OpenAI messages 里收集附件（图片 / 文件）。
+ *
+ * 【onlyLastUser 的来由（2026-11-29 用户反馈）】
+ * 云盘上游只要**请求里带 attachment** 就会把这一轮交给识图模型（豆包）回答。
+ * 而客户端（DSH/Kelivo 等）每轮都重发全量历史，旧实现扫整段 messages，
+ * 于是历史里的图片每轮都被重新上传成附件 —— 结果是：一次发图之后，
+ * 哪怕后面全是纯文本，整个会话也一直由豆包回答，思考（reasoning）恒为 0。
+ * 所以默认只取**当前轮**的附件；旧行为可用 IMAGE_LAST_TURN_ONLY=0 恢复。
+ */
+function collectImages(messages, { onlyLastUser = false } = {}) {
   const out = [];
-  for (const msg of messages || []) {
+  const list = messages || [];
+  const from = onlyLastUser ? currentTurnStart(list) : 0;
+  for (let mi = from; mi < list.length; mi++) {
+    const msg = list[mi];
     const c = msg?.content;
     if (!Array.isArray(c)) continue;
     for (const part of c) {
@@ -1673,8 +1753,11 @@ async function switchModel(modelType, { thinking, networkSearch } = {}) {
     userId: CFG.userId,
     sourceChannel: CFG.sourceChannel,
     modelType,
-    networkSearchStatus: networkSearch !== undefined ? !!networkSearch : true,
   };
+  // 【2026-11-29 修正】原来这里是 `networkSearch !== undefined ? !!networkSearch : true`，
+  // 等于**每次切模型都把账号级联网搜索打开**——用户在大盘端关掉的搜索会被代理悄悄改回来，
+  // 而且这是账号级配置，会影响 App 里所有对话。没明确要求就不传该字段。
+  if (networkSearch !== undefined) body.networkSearchStatus = !!networkSearch;
   if (thinking !== undefined) body.modelThinkingStatus = !!thinking;
   const { json: j, text } = await aiConfig('/config', body);
   if (!j || j.success !== true) throw new Error(j?.message || text.slice(0, 200) || '切换失败');
@@ -1683,6 +1766,8 @@ async function switchModel(modelType, { thinking, networkSearch } = {}) {
 
 /** 记住当前模型，避免每次请求都切换。注意：这是进程内缓存，可能落后于上游真实状态。 */
 let currentUpstreamModel = '';
+/** 上次同步给账号级的思考开关。思考档位变化时必须重切一次，否则开关不会跟着变。 */
+let currentUpstreamThinking = null;
 /** 上次向上游核对"当前生效模型"的时间戳。用于给核对加 TTL，避免每请求一次往返。 */
 let lastModelVerifyAt = 0;
 const MODEL_VERIFY_TTL = Number(process.env.MODEL_VERIFY_TTL_MS || 60000);
@@ -1745,6 +1830,71 @@ const safeJson = (s) => {
   try { return JSON.parse(s); } catch { return null; }
 };
 
+// ---------- 上游「意图卡片」检测 ----------
+/**
+ * 上游有一层模型前置的意图路由：当用户文本命中某些功能词（实测「图片」「识图」「截图」），
+ * 它**不回答**，而是返回一张技能卡片：
+ *
+ *   data.outputCommand = {command:"036", subCommand:"036006", argumentMap:{}}
+ *   data.leadCopy      = {promptCopy:"为您推荐以下功能", linkName:"AI相机", intentionCommand:"036006"}
+ *   data.flowResult.outContent = ""      ← 正文为空，reasoning 也为空
+ *
+ * 代理原本把 leadCopy.promptCopy 当兜底正文（那是为「搜不到功能」的提示加的），
+ * 于是用户看到的就是一句「为您推荐以下功能」，问题完全没被回答。
+ *
+ * 这层路由在模型之前跑，实测系统指令（prompt 字段）与零宽字符都绕不过去，
+ * 唯一有效的办法是**改写触发词**后重发（见 defuseIntentTriggers）。
+ */
+const INTENT_CARD_COPY_RE = /推荐以下功能|为你推荐|为您推荐|功能推荐/;
+function isIntentCard(o) {
+  const d = o?.data;
+  if (!d) return false;
+  const fr = d.flowResult || {};
+  const out = typeof fr.outContent === 'string' ? fr.outContent.trim() : '';
+  const rc = typeof fr.reasoningContent === 'string' ? fr.reasoningContent.trim() : '';
+  if (out || rc) return false;                       // 有正文/思考 → 不是纯卡片
+  const cmd = String(d.outputCommand?.command ?? '');
+  const copy = d.leadCopy?.promptCopy || d.leadCopy?.titleCopy || '';
+  // 实测补充（2026-11-29，423 次采样）：
+  //   · 036 = 「AI相机」技能卡；021 = 功能搜索兜底（"没搜到你想要的功能…"），两者都不回答用户。
+  //   · **036 带正文时是合法识图回答**（22 次实测全是正常描述），所以"正文为空"是必须条件，
+  //     只看 command 会误杀。上面已经先判了空正文/空思考。
+  return cmd === '036' || cmd === '021' || INTENT_CARD_COPY_RE.test(String(copy));
+}
+
+/** 卡片重试时最多改写几次（1 次足够：改写后仍出卡片说明上游换了规则） */
+const INTENT_CARD_RETRIES = Math.max(0, Number(process.env.INTENT_CARD_RETRIES ?? 2));
+/** 置 0 可关闭卡片处理，退回"把卡片文案当回答"的旧行为 */
+const INTENT_CARD_DEFUSE = process.env.INTENT_CARD_DEFUSE !== '0';
+
+/**
+ * 把触发上游意图路由的功能词换成同义说法。
+ *
+ * 只用于**已经确认命中卡片之后的这一次重试**，不改动正常请求里的用户原文，
+ * 因此不会影响文件路径这类需要逐字精确的场景（那些请求本来也不会命中卡片）。
+ * 映射依据是实测：同义说法不触发路由，且模型语义理解不受影响。
+ */
+function defuseIntentTriggers(text, { hasAttachments = false } = {}) {
+  if (typeof text !== 'string' || !text) return text;
+  // 实测（各 3 次，2026-11-29）：
+  //   · 只换同义词没用 ——「照片」「看图」同样命中卡片（1/3 通过，等于碰运气）；
+  //   · 「截图」是硬触发词 —— 必须整体换成「屏幕截图」才稳定（6/6 通过）；
+  //   · 句尾补一句「注意本轮没有附件，请不要推荐功能。」对图片/照片/识图稳定有效（9/9）；
+  //   · 同样的说明放**句首**无效，说明上游看的是结尾语义。
+  // 所以策略 = 换掉硬触发词 + 在**结尾**补说明，两者缺一不可。
+  // 【2026-11-29 侦查结论修正】别再做词表替换（图片→照片、识图→看图 实测全部无效）：
+  // 触发条件是语义级的"指着一个本该在眼前的实体"，`这张桌子是什么材质` 这种 18/18 也出卡片。
+  // 唯一有效的两招：
+  //   ① 句尾断言「本轮没有附件」——0/54 出卡片（同样的句子放**句首**是 6/6 失败，
+  //      只写"请直接回答/不要推荐"也是 6/6 失败，所以这句话必须带上"没有附件"且放在结尾）；
+  //   ② 截图→屏幕截图（0/6，另一个记号）。
+  let out = text.replace(/截图/g, '屏幕截图');
+  const note = hasAttachments
+    ? '\n\n（请直接回答上面的问题。）'
+    : '\n\n（注意：本轮没有附件。请直接回答上面的问题，不要输出功能推荐、功能列表或引导语。）';
+  return out + note;
+}
+
 /** 超限后新的预算：折半，但不低于 MIN_BUDGET（再小就等于丢掉全部历史） */
 const nextBudget = (b) => Math.max(MIN_BUDGET, Math.floor(b / 2));
 
@@ -1788,13 +1938,19 @@ function estimateTokens(text) {
 
 async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget }) {
   let b = Math.max(MIN_BUDGET, Number(budget) || MIN_BUDGET);
+  const hadAttachments = !!((imageFileIds && imageFileIds.length) || (documents && documents.length));
+  let defuse = null;          // 卡片重试①：改写文本（句尾补「本轮没有附件」+ 截图→屏幕截图）
+  let forceLlm = false;       // 卡片重试②：enableForceLlm=true 绕过上游前置路由
+  let cardTries = 0;
   for (let attempt = 0; ; attempt++) {
     // build() 接收一个 sink 对象，buildDialogue 会把系统指令写进 sink.systemPrompt。
     // 用 sink 而不是全局变量：并发请求会互相覆盖全局值，导致标题请求读到
     // 别的请求的系统提示词，输出「好的，为您生成会话标题：你好」这种带前缀的怪句。
     const sink = {};
-    const prompt = build(b, sink);
-    const { resp } = await callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents });
+    const rawPrompt = build(b, sink);
+    const prompt = defuse ? defuse(rawPrompt) : rawPrompt;
+    if (defuse && CFG.debug) console.log('[intent] 已改写触发词后重发，长度', rawPrompt.length, '→', prompt.length);
+    const { resp } = await callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm });
     if (CFG.debug) console.log('[sink] sys=' + JSON.stringify((sink.systemPrompt||'').slice(0,60)) + ' dlgLen=' + prompt.length + ' dlgHead=' + JSON.stringify(prompt.slice(0,50)));
     // MCLOUD_DUMP_SYS=1：把这次真正发给上游的系统指令与正文全文落盘，用于逐字核对提示词。
     // 默认关闭：提示词可能含用户内容，不该默认写进日志。
@@ -1847,11 +2003,39 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
           break;
         }
         if (o && o.success === false) { decided = true; break; }   // 其它错误：原样透传
+        // 意图卡片：正文/思考都为空，只有技能推荐。此时还没写客户端一个字节，可以重试。
+        if (o && isIntentCard(o)) { verdict = 'card'; decided = true; break; }
         if (o && o.success === true) { decided = true; break; }    // 正常首帧：放行
         if (r.text || r.reasoning) { decided = true; break; }      // 已经出正文：放行
       }
       if (decided) break;
       if (pre.length > PEEK_LIMIT) break;
+    }
+
+    if (verdict === 'card') {
+      try { await rd.cancel(); } catch {}
+      const cmd = (() => {
+        for (const ln of String(pre).split(/\r?\n/)) {
+          const t = ln.trim();
+          if (!t.startsWith('data:')) continue;
+          const j = safeJson(t.slice(5).trim());
+          if (j?.data?.outputCommand) return JSON.stringify(j.data.outputCommand);
+        }
+        return '{}';
+      })();
+      if (INTENT_CARD_DEFUSE && cardTries < INTENT_CARD_RETRIES) {
+        cardTries++;
+        // 两级重试：① 句尾断言「本轮没有附件」（实测 0/54 卡片）；② enableForceLlm=true（78/78）。
+        if (cardTries === 1) defuse = (t) => defuseIntentTriggers(t, { hasAttachments: hadAttachments });
+        else forceLlm = true;
+        console.warn(`[intent] 上游返回意图卡片 ${cmd}（正文/思考为空），${cardTries === 1 ? '改写文本' : 'enableForceLlm'} 重试 ${cardTries}/${INTENT_CARD_RETRIES}`);
+        continue;
+      }
+      console.warn(`[intent] 仍是功能推荐卡片 ${cmd}，无法绕开；本轮不产出回答`);
+      return {
+        ok: false, status: 502, intentCard: true,
+        msg: '上游把这句话当成了功能请求，返回了功能推荐卡片（没有实际回答）。换个说法、或直接把图片/文件附上再问。',
+      };
     }
 
     if (verdict === 'over') {
@@ -3717,6 +3901,12 @@ document.getElementById('s').onclick=async()=>{
 
       // model 之后会被上游元数据里的真实模型名覆盖（客户端传的参数不生效）
 
+      // 切模型时要顺带同步账号级思考开关，所以先按本轮档位算一次。
+      // decideThinking 现在只看档位（不看文本），这里的值与后面的 thinking 完全一致，
+      // 提前算只是为了让「切模型」这段能拿到它——那里在 thinking 声明之前执行。
+      const thinkForSync = decideThinking(
+        !!(body.reasoning_effort && body.reasoning_effort !== 'off'), '', body.reasoning_effort);
+
       // 按请求的 model 切换上游账号模型（账号级配置，切换后立即生效）。
       // 失败不阻断对话：记录警告后继续用当前已生效的模型，避免因切换问题整轮不可用。
       if (body.model) {
@@ -3755,6 +3945,9 @@ document.getElementById('s').onclick=async()=>{
         // 实测这次 config/get 往返 140~240ms，按日志 172 次请求累计约 25~40 秒纯开销。
         // 改为 60 秒核对一次（MODEL_VERIFY_TTL_MS 可调），稳态下直接省掉这次往返。
         let needSwitch = want && want !== currentUpstreamModel;
+        // 同一个模型也要同步思考开关：上一轮 effort=off 会把账号级 thinking 置 false，
+        // 这一轮 high 若不重切，账号级仍是 false，只剩请求级布尔在撑 → 实测会时有时无。
+        if (want && thinkForSync !== currentUpstreamThinking) needSwitch = true;
         if (want && !needSwitch && Date.now() - lastModelVerifyAt > MODEL_VERIFY_TTL) {
           try {
             const cur = await fetchUpstreamModel();
@@ -3767,7 +3960,11 @@ document.getElementById('s').onclick=async()=>{
         }
         if (needSwitch) {
           try {
-            await switchModel(want);
+            // 把本轮思考档位同步到账号级开关：上游对请求级 enableModelThinking 的处理
+            // 并不总是可靠（同一句短问题 5 次里只有 2~3 次真的返回 reasoning），
+            // 账号级 modelThinkingStatus 一起置上，模型侧才会稳定进入思考。
+            await switchModel(want, { thinking: thinkForSync });
+            currentUpstreamThinking = thinkForSync;
             currentUpstreamModel = want;
             if (CFG.debug) console.log('[switch] 已切换上游模型 →', want);
           } catch (e) {
@@ -3856,6 +4053,7 @@ document.getElementById('s').onclick=async()=>{
       const created = Math.floor(Date.now() / 1000);
 
       dlog('model', model, 'budget', budget, 'stream', stream);
+      dlog('thinking', thinking, 'effort', JSON.stringify(body.reasoning_effort ?? null));
       if (CFG.debug) console.log('[body] ' + JSON.stringify({
         reasoning_effort: body.reasoning_effort,
         stream: body.stream,
@@ -3865,10 +4063,26 @@ document.getElementById('s').onclick=async()=>{
       }));
       if (CFG.debug) console.log('[dialogue]\n' + buildPrompt(budget) + '\n[/dialogue]');
 
-      // 图片：先上传到云盘拿 fileId，上游才认
+      // 图片：先上传到云盘拿 fileId，上游才认。
+      // 【2026-11-29 关键修复】只取**当前轮**的附件。客户端每轮重发全量历史，
+      // 旧实现把历史图片也重新上传 → 请求永远带 attachment → 上游永远走识图模型（豆包），
+      // 后续纯文本轮次也拿不到思考。历史图片在文本里仍有 [图片] 占位，语义不丢。
       let imageFileIds = [];
       let documents = [];
-      const imgs = collectImages(messages);
+      const IMAGE_LAST_TURN_ONLY = process.env.IMAGE_LAST_TURN_ONLY !== '0';
+      let imgs = collectImages(messages, { onlyLastUser: IMAGE_LAST_TURN_ONLY });
+      const skippedAttachments = IMAGE_LAST_TURN_ONLY ? Math.max(0, collectImages(messages).length - imgs.length) : 0;
+      // 本轮没新附件，但用户在追问历史里的图 → 只补最近这一张。
+      // 目的：既不让纯文本轮被识图模型接管，也不让"问图"的轮次撞上游的「为您推荐以下功能」。
+      let followUpImage = false;
+      if (!imgs.length && skippedAttachments > 0 && IMAGE_FOLLOWUP_RE.test(lastUserText || '')) {
+        const histImgs = collectImages(messages).filter((x) => x.kind !== 'file');
+        if (histImgs.length) {
+          imgs = [histImgs[histImgs.length - 1]];
+          followUpImage = true;
+          console.log('[附件] 本轮在追问历史图片 → 补最近一张（其余历史附件仍不重传）');
+        }
+      }
       if (imgs.length) {
         for (const it of imgs.slice(0, 8)) {
           if (it.kind === 'id') { imageFileIds.push(it.id); continue; }
@@ -3876,7 +4090,7 @@ document.getElementById('s').onclick=async()=>{
             try {
               const up = await uploadBuffer(it.buf, it.name, it.mime);
               documents.push({ fileId: up.fileId, name: it.name, size: it.buf.length });
-              console.log('[文件] 已上传', it.name, it.buf.length, 'B →', up.fileId);
+              console.log('[文件]', up.cached ? '命中上传缓存' : '已上传', it.name, it.buf.length, 'B →', up.fileId);
             } catch (e) { console.error('[文件] 上传失败:', e.message); }
             continue;
           }
@@ -3898,13 +4112,27 @@ document.getElementById('s').onclick=async()=>{
               up = await uploadImage(it.url);
             }
             imageFileIds.push(up.fileId);
-            console.log('[图片] 已上传', up.name, up.size, 'B →', up.fileId);
+            console.log('[图片]', up.cached ? '命中上传缓存' : '已上传', up.name, up.size, 'B →', up.fileId);
           } catch (e) {
             console.error('[图片] 上传失败:', e.message);
           }
         }
         if (!imageFileIds.length) console.log('[图片] 全部上传失败，按纯文本处理');
         console.log('[附件] 图片=' + JSON.stringify(imageFileIds) + ' 文档=' + JSON.stringify(documents.map(d=>d.name)) + ' 来源=' + JSON.stringify(imgs.map(i => i.kind)));
+      }
+      if (!imgs.length && skippedAttachments > 0) {
+        console.log(`[附件] 本轮无新附件；已忽略历史附件 ${skippedAttachments} 个（不再重传，避免上游整段对话锁到识图模型）`);
+      } else if (skippedAttachments > 0) {
+        console.log(`[附件] 另外忽略历史附件 ${skippedAttachments} 个`);
+      }
+      if (imageFileIds.length || documents.length) {
+        // 上游只要收到附件就会把这一轮交给识图模型（豆包），且不理会 enableModelThinking。
+        // 它可能同时改动账号级模型选择，而本地缓存还以为是自己设的那个 →
+        // 后续纯文本轮次会在 60 秒核对周期内继续用豆包答。这里直接作废缓存，下一轮强制重切。
+        currentUpstreamModel = '';
+        currentUpstreamThinking = null;
+        lastModelVerifyAt = 0;
+        dlog('本轮带附件 → 已作废模型缓存，下一轮强制重新确认/切换模型');
       }
 
       // 开流 + 超长自动降级：openUpstream 会在**尚未向客户端写任何字节**时预读首帧，
