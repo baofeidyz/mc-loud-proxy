@@ -222,6 +222,16 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 | `INTENT_CARD_RETRIES` | `2` | 上游返回意图卡片时的重试次数 |
 | `INTENT_CARD_DEFUSE` | 开 | `0` 关闭意图卡片改写重试 |
 | `EMPTY_RETRIES` | `2` | 上游偶发「空回答」（finishReason=stop 但无正文）时的重试次数，用 `enableForceLlm` 绕过前置路由 |
+| `MAX_UPSTREAM_TRIES` | `6` | **单个客户端请求**的上游调用总预算（含工具轮与三种重试）；耗尽返回 `retry_exhausted`。重试之间会退避（300ms 起、指数、带抖动） |
+| `UPLOAD_CONCURRENCY` | `4` | 多附件并行上传的并发度（结果仍按原顺序回填） |
+| `MODELS_CACHE_TTL_MS` | `60000` | `/v1/models` 上游列表/目录的缓存时长（`refreshUpstreamModels(force)` 会绕过） |
+| `MODELS_BODY_TTL_MS` | `60000` | `/v1/models` 最终响应体的缓存时长（省掉组装+序列化的 43ms） |
+| `MAX_INFLIGHT` | `8` | 同时在处理的上游请求上限，超出排队 |
+| `MAX_QUEUE` | `32` | 排队上限，队满直接返回 429 |
+| `MODEL_VERIFY_TTL_MS` | `300000` | 模型核对周期（核对接了缓存，开销已很小） |
+| `UPSTREAM_TIMEOUT_MS` | `300000` | 对话请求整轮超时；客户端断开时也会立即中止上游 |
+| `UPLOAD_TIMEOUT_MS` | `120000` | 云盘上传 / URL 抓取超时 |
+| `API_TIMEOUT_MS` | `15000` | 模型配置类接口超时 |
 | `AUTH_ALL` | 关 | `1` 时 `apiKey` 覆盖**所有**路由（含 `/health`、`/setup`），旧行为 |
 | `AUTH_LOOPBACK_EXEMPT` | 开 | `0` 时本机回环请求也要 `apiKey`（默认豁免，只拦外部来源） |
 | `AUTO_ATTACH_LOCAL` | 开 | `0` 关闭本地文件直传 |
@@ -236,6 +246,9 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 - **模型受账号白名单限制**：`/v1/models` 里列出的模型不一定都能切，切换失败会明确报错而不是静默降级。
 - **令牌会过期**：通常几周，到期用 TokenCatcher 重新登录一次即可。
 - **上下文窗口小**：部分模型仅 9000 字符，工具清单会占用可观预算，工具多时会被压缩成索引形式。
+- **失败不再伪装成正常结束**：上游中断/超时时，流式响应会发一个结构化 `error` 帧（`code: upstream_timeout` / `upstream_stream_error`）再 `[DONE]`，不再把 `[proxy error]` 写进正文、也不再补 `finish_reason: stop`；非流式直接返回 502/504。
+- **并发闸门**：超过 `MAX_INFLIGHT` 的请求排队，队满（`MAX_QUEUE`）返回 429 `rate_limit_error`，避免上游变慢时把进程拖垮。
+- **进程级兜底**：`uncaughtException` / `unhandledRejection` / `server.on('error')` 会记录并以退出码 1 退出，交给 `start.sh` 重新拉起——比带坏状态继续服务安全，但需要你有重启手段（Termux 可用 `while true; do bash start.sh; sleep 2; done` 之类守护）。
 - **上游偶发空回答**：同一请求实测会出现 `finishReason=stop` 但正文与思考全空（3 次里 0/0/正常），客户端表现为空白消息。代理识别后自动用 `enableForceLlm` 重试（`EMPTY_RETRIES` 默认 2），仍为空才返回明确错误。
 - **上游有意图路由，会返回功能推荐卡片**：没有附件、语义上又指着一个本该在眼前的实体时（如「这张图片是什么？」），上游可能不回答而是返回「为您推荐以下功能」卡片（`outputCommand` 036「AI相机」/021 功能搜索兜底，正文与思考均为空）。代理检测后按顺序重试：句尾补「本轮没有附件」+ 截图→屏幕截图，再用 `enableForceLlm=true` 绕过前置路由；仍失败返回明确错误，而不是把卡片文案当回答。`INTENT_CARD_RETRIES` 默认 2，`INTENT_CARD_DEFUSE=0` 关闭。词表替换无效——同一句换个说法照样命中。
 

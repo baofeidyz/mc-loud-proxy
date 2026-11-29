@@ -443,7 +443,7 @@ function prettyUpstreamName(code) {
 async function refreshUpstreamModels(force = false) {
   if (!force && upstreamModels.length && Date.now() - upstreamModelsAt < MODEL_TTL) return upstreamModels;
   try {
-    const cfg = await fetchModelConfig();
+    const cfg = await fetchModelConfig({ fresh: force });
     upstreamModels = (cfg.modelList || []).map((m) => ({ code: m.modelType, name: m.description || prettyUpstreamName(m.modelType) }));
     upstreamModelsAt = Date.now();
     for (const m of upstreamModels) {
@@ -1451,6 +1451,19 @@ function buildDialogue(messages, tools, { showTools = true, budget, machineTask 
 }
 
 // ---------- 请求上游 ----------
+/**
+ * 上游超时。用户要求「速度和稳定并存」：没有超时的 fetch 一旦遇到半开连接，
+ * 请求会永久挂住（客户端只能自己断），并发一多就把进程的 socket 耗尽。
+ * 分档设置：对话整轮最长 5 分钟（长回答要留余量）、上传/下载 1~2 分钟、配置类 15 秒。
+ * 用 AbortSignal.timeout（Node 18+），不可用时退化为 undefined（保持旧行为）。
+ */
+const TIMEOUT_CHAT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 300000);
+const TIMEOUT_UPLOAD_MS = Number(process.env.UPLOAD_TIMEOUT_MS || 120000);
+const TIMEOUT_API_MS = Number(process.env.API_TIMEOUT_MS || 15000);
+function withTimeout(ms) {
+  try { return AbortSignal.timeout(ms); } catch { return undefined; }
+}
+
 function upstreamHeaders(tid) {
   const h = {
     'Content-Type': 'application/json',
@@ -1535,10 +1548,16 @@ async function callUpstream(opts) {
   // 只构造一次：buildPayload 内含 localIso()（当前时间），调两次会得到两份
   // 时间戳不同的 payload，返回给调用方的那份**不是实际发送的**，调试时会被误导。
   const payload = buildPayload(opts);
+  // 超时 + 客户端断开（res.close）任一触发都中止上游，避免客户端早走了还在烧额度
+  let sig = withTimeout(TIMEOUT_CHAT_MS);
+  if (opts.signal && typeof AbortSignal !== 'undefined' && AbortSignal.any) {
+    try { sig = AbortSignal.any([sig, opts.signal].filter(Boolean)); } catch {}
+  } else if (opts.signal) sig = opts.signal;
   const resp = await fetch(url, {
     method: 'POST',
     headers: upstreamHeaders(tid),
     body: JSON.stringify(payload),
+    signal: sig,
   });
   return { resp, tid, url, payload };
 }
@@ -1579,7 +1598,37 @@ function uploadCacheSet(sha, v) {
  * 云盘三步上传：createFile → PUT(uploadUrl) → complete
  * 成功后返回 fileId，可放进 attachment.dialogueIdList 或 imageList。
  */
+/** 同内容正在上传中的任务（sha → promise）。并发上传同一张图时只发一次 create。 */
+const UPLOAD_INFLIGHT = new Map();
+
 async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
+  const sha = crypto.createHash('sha256').update(buf).digest('hex');
+  const hit = uploadCacheGet(sha);
+  if (hit) return hit;
+  const running = UPLOAD_INFLIGHT.get(sha);
+  if (running) return running;
+  const task = (async () => {
+    try {
+      try {
+        return await uploadBufferRaw(buf, name, mime);
+      } catch (e) {
+        // 【2026-11-29】并行上传改完后暴露的问题：两份相同内容同时 create 会撞名
+        //（上游按文件名去重，返回 00010327「文件名冲突」）。加随机后缀重试一次即可。
+        if (!/文件名冲突|已存在同名|00010327/.test(String(e.message || ''))) throw e;
+        const dot = name.lastIndexOf('.');
+        const ext = dot > 0 ? name.slice(dot) : '';
+        const stem = dot > 0 ? name.slice(0, dot) : name;
+        const alt = `${stem}-${crypto.randomBytes(3).toString('hex')}${ext}`;
+        console.warn('[上传] 文件名冲突，改用', alt, '重试一次');
+        return await uploadBufferRaw(buf, alt, mime);
+      }
+    } finally { UPLOAD_INFLIGHT.delete(sha); }
+  })();
+  UPLOAD_INFLIGHT.set(sha, task);
+  return task;
+}
+
+async function uploadBufferRaw(buf, name, mime = 'application/octet-stream') {
   // 个人云盘上传链路（create → PUT → complete）。
   // 聊天附件只认个人云盘域的 fileId，知识库 fileId 会报 10022023「文件(目录)已经不存在」。
   const sha = crypto.createHash('sha256').update(buf).digest('hex');
@@ -1590,7 +1639,7 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
   H['x-yun-api-version'] = 'v1';
   const api = async (path, body) => {
     const r = await fetch(`https://personal-kd-njs.yun.139.com/hcy/file/${path}`, {
-      method: 'POST', headers: H, body: JSON.stringify(body),
+      method: 'POST', headers: H, body: JSON.stringify(body), signal: withTimeout(TIMEOUT_API_MS),
     });
     const j = await r.json().catch(() => null);
     if (!j || j.success !== true) throw new Error(j?.message || `云盘接口失败: ${path}`);
@@ -1626,6 +1675,7 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
   if (uploadUrl) {
     const put = await fetch(uploadUrl, {
       method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: buf,
+      signal: withTimeout(TIMEOUT_UPLOAD_MS),
     });
     if (!put.ok) throw new Error(`上传 PUT 失败: ${put.status}`);
     await api('complete', {
@@ -1651,7 +1701,10 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
  *   - AUTO_ATTACH_LOCAL=0 可整体关闭。
  */
 const AUTO_ATTACH_LOCAL = process.env.AUTO_ATTACH_LOCAL !== '0';
-const LOCAL_FILE_MAX = Number(process.env.LOCAL_FILE_MAX_BYTES || 2 * 1024 * 1024);
+const LOCAL_FILE_MAX = Number(process.env.LOCAL_FILE_MAX_BYTES || 512 * 1024);
+// 文档附件的**字符**上限比字节更重要：253KB 的 server.mjs 实测传上去后上游直接空回答
+//（远超 3~4 万字符的上下文）。超限就不直传，留给客户端的 read/bash 工具分页读。
+const LOCAL_DOC_MAX_CHARS = Number(process.env.LOCAL_DOC_MAX_CHARS || 48000);
 const LOCAL_ROOT = process.env.LOCAL_ROOT || process.cwd();
 const LOCAL_FILE_EXT_RE = /\.(?:md|markdown|txt|json|ya?ml|toml|ini|cfg|log|csv|tsv|js|mjs|cjs|ts|tsx|jsx|py|java|kt|go|rs|c|h|cpp|sh|html|css|scss|sql|xml)$/i;
 
@@ -1746,15 +1799,16 @@ const IMAGE_FOLLOWUP_RE = /(这|那|该|此)(张|幅|个)?(图|照片|截图|画
  * 哪怕后面全是纯文本，整个会话也一直由豆包回答，思考（reasoning）恒为 0。
  * 所以默认只取**当前轮**的附件；旧行为可用 IMAGE_LAST_TURN_ONLY=0 恢复。
  */
-function collectImages(messages, { onlyLastUser = false } = {}) {
+function collectImages(messages, { onlyLastUser = false, withIndex = false } = {}) {
   const out = [];
   const list = messages || [];
   const from = onlyLastUser ? currentTurnStart(list) : 0;
-  for (let mi = from; mi < list.length; mi++) {
-    const msg = list[mi];
+  for (let idxOfMsg = from; idxOfMsg < list.length; idxOfMsg++) {
+    const msg = list[idxOfMsg];
     const c = msg?.content;
     if (!Array.isArray(c)) continue;
     for (const part of c) {
+      const mi = withIndex ? idxOfMsg : 0;
       if (part?.type === 'file' || part?.type === 'input_file') {
         const f = part.file || part.input_file || {};
         const data = f.file_data || f.data || '';
@@ -1764,7 +1818,7 @@ function collectImages(messages, { onlyLastUser = false } = {}) {
           const buf = m ? (m[2] ? Buffer.from(m[3], 'base64') : Buffer.from(decodeURIComponent(m[3]), 'utf8'))
                         : Buffer.from(String(data), 'utf8');
           const mime = (m && m[1]) || 'text/plain';
-          if (buf.length) out.push({ kind: 'file', name: nm, buf, mime });
+          if (buf.length) out.push({ kind: 'file', name: nm, buf, mime, mi });
         } catch {}
         continue;
       }
@@ -1772,13 +1826,13 @@ function collectImages(messages, { onlyLastUser = false } = {}) {
         const raw = part.image_url?.url || part.image_url;
         if (typeof raw !== 'string') continue;
         const u = raw.trim();
-        if (u.startsWith('data:')) { out.push({ kind: 'data', url: u }); continue; }
-        if (/^https?:\/\//i.test(u)) { out.push({ kind: 'http', url: u }); continue; }
+        if (u.startsWith('data:')) { out.push({ kind: 'data', url: u, mi }); continue; }
+        if (/^https?:\/\//i.test(u)) { out.push({ kind: 'http', url: u, mi }); continue; }
         // 允许直接传 /v1/files 返回的 fileId（可带 mcloud: 前缀），省掉重复上传
         const id = u.replace(/^mcloud:/i, '');
-        if (/^F[\w-]{16,}$/.test(id)) { out.push({ kind: 'id', id }); continue; }
+        if (/^F[\w-]{16,}$/.test(id)) { out.push({ kind: 'id', id, mi }); continue; }
         // 部分客户端（如 Kelivo）直接给裸 base64，不带 data: 前缀
-        if (u.length > 100 && /^[A-Za-z0-9+/=\s]+$/.test(u)) out.push({ kind: 'b64', data: u.replace(/\s+/g, '') });
+        if (u.length > 100 && /^[A-Za-z0-9+/=\s]+$/.test(u)) out.push({ kind: 'b64', data: u.replace(/\s+/g, ''), mi });
       }
     }
   }
@@ -1801,6 +1855,7 @@ async function aiConfig(path, body) {
     method: 'POST',
     headers: h,
     body: JSON.stringify(body),
+    signal: withTimeout(TIMEOUT_API_MS),
   });
   const txt = await r.text();
   let j = null;
@@ -1811,7 +1866,35 @@ async function aiConfig(path, body) {
 }
 
 /** 读取可用模型列表 + 当前状态 */
-async function fetchModelConfig() {
+// 【2026-11-29 提速】/v1/models 每次要打两次上游（可用列表 + 完整目录），实测约 400~600ms。
+// 这两个结果分钟级才变，加 60s TTL + 并发去重（in-flight 只发一次）。
+// 需要最新数据时传 { fresh: true }（refreshUpstreamModels(force) 会透传）。
+const MODELS_CACHE_TTL = Number(process.env.MODELS_CACHE_TTL_MS || 60000);
+// /v1/models 的最终响应体缓存（组装+序列化也要钱：实测 43ms/次）
+const MODELS_BODY_TTL = Number(process.env.MODELS_BODY_TTL_MS || 60000);
+const modelsBodyCache = { at: 0, body: '' };
+const modelCfgCache = { at: 0, val: null, inflight: null };
+const modelCatalogCache = { at: 0, val: null, inflight: null };
+
+function cachedFetch(box, raw, { fresh = false } = {}) {
+  const now = Date.now();
+  if (!fresh && box.val && now - box.at < MODELS_CACHE_TTL) return Promise.resolve(box.val);
+  if (box.inflight) return box.inflight;
+  box.inflight = (async () => {
+    try {
+      const v = await raw();
+      box.val = v; box.at = Date.now();
+      return v;
+    } finally { box.inflight = null; }
+  })();
+  return box.inflight;
+}
+
+async function fetchModelConfig(opts = {}) {
+  return cachedFetch(modelCfgCache, fetchModelConfigRaw, opts);
+}
+
+async function fetchModelConfigRaw() {
   const { json: j, text } = await aiConfig('/config/get', {
     userId: CFG.userId,
     sourceChannel: CFG.sourceChannel,
@@ -1839,12 +1922,17 @@ async function fetchModelConfig() {
  *
  * 所以本函数只负责「让客户端也看得见」，能不能用由 modelList 决定。
  */
-async function fetchModelCatalog() {
+async function fetchModelCatalog(opts = {}) {
+  return cachedFetch(modelCatalogCache, fetchModelCatalogRaw, opts);
+}
+
+async function fetchModelCatalogRaw() {
   const tid = crypto.randomUUID();
   const h = upstreamHeaders(tid);
   h['x-yun-api-version'] = 'v2';
   delete h.Accept;
   const r = await fetch(`${CFG.baseUrl}/api/outer/assistant/config/get`, {
+    signal: withTimeout(TIMEOUT_API_MS),
     method: 'POST',
     headers: h,
     body: JSON.stringify({
@@ -1883,13 +1971,27 @@ async function switchModel(modelType, { thinking, networkSearch } = {}) {
   return true;
 }
 
+/**
+ * 【2026-11-29 审计 R1，P0】模型/思考的"检查—切换—发送"必须串行。
+ * 审计实测复现：A 请求核对完模型（deepseek）、正在传附件时，B 请求把账号级模型
+ * 改成 glm，A 随后发出的对话实际由 glm 回答，而响应 model 字段仍写 deepseek——
+ * 客户端完全无感。用一把进程内互斥锁把"确保模型 + 首个上游请求"圈成临界区；
+ * 只锁这一个短窗口（拿 resp 即释放），不影响后续流式读取的并发。
+ */
+let modelLockChain = Promise.resolve();
+function withModelLock(fn) {
+  const run = modelLockChain.then(fn, fn);
+  modelLockChain = run.then(() => {}, () => {});
+  return run;
+}
+
 /** 记住当前模型，避免每次请求都切换。注意：这是进程内缓存，可能落后于上游真实状态。 */
 let currentUpstreamModel = '';
 /** 上次同步给账号级的思考开关。思考档位变化时必须重切一次，否则开关不会跟着变。 */
 let currentUpstreamThinking = null;
 /** 上次向上游核对"当前生效模型"的时间戳。用于给核对加 TTL，避免每请求一次往返。 */
 let lastModelVerifyAt = 0;
-const MODEL_VERIFY_TTL = Number(process.env.MODEL_VERIFY_TTL_MS || 60000);
+const MODEL_VERIFY_TTL = Number(process.env.MODEL_VERIFY_TTL_MS || 300000);
 
 /**
  * 问上游"你现在实际用哪个模型"，用于校正本地缓存。失败返回空串。
@@ -1902,13 +2004,12 @@ const MODEL_VERIFY_TTL = Number(process.env.MODEL_VERIFY_TTL_MS || 60000);
  */
 async function fetchUpstreamModel() {
   try {
-    const { json: j } = await aiConfig('/config/get', {
-      userId: CFG.userId,
-      sourceChannel: CFG.sourceChannel,
-      versionInfo: { h5Version: '2.4.2' },
-    });
-    const d = j?.data;
-    const list = Array.isArray(d) ? d : d?.modelList || j?.modelList || [];
+    // 【2026-11-29 性能审计 #1】这里原来直连上游 config/get，与 fetchModelConfig 完全同一个
+    // endpoint、同一个 body，却绕过了 60s 缓存 —— 实测 P50 547ms、P90 1.5s，而且每次带图轮次
+    // 之后都会触发一次（旧实现会作废模型缓存），直接压在生成前的关键路径上。
+    // 现在复用已带 TTL + 并发去重的 fetchModelConfig，等于白拿一份缓存。
+    const cfg = await fetchModelConfig();
+    const list = cfg?.modelList || [];
     const cur =
       list.find((m) => m.defaultMode === 1) ||
       list.find((m) => m.currentlySelect || m.selected || m.currentDefault);
@@ -1997,6 +2098,17 @@ function isEmptyAnswer(o) {
 /** 空回答最多重试几次（同一句连测 3 次会出现 0/0/正常，属上游抖动，不是请求错误） */
 const EMPTY_RETRIES = Math.max(0, Number(process.env.EMPTY_RETRIES ?? 2));
 
+/**
+ * 【2026-11-29 稳定性审计 P0】单个客户端请求的上游调用总预算。
+ * 原来三套重试（意图卡片 2 + 空回答 2 + 超长 2）各自计数，再乘工具轮（默认 20），
+ * 最坏能打 147 次上游且零退避 —— 上游一抖动就变成自我 DDoS。
+ * 现在：一个客户端请求共享一份预算（含工具轮），耗尽直接给 retry_exhausted；
+ * 重试前退避 300ms 起、指数增长、带抖动。
+ */
+const MAX_UPSTREAM_TRIES = Math.max(1, Number(process.env.MAX_UPSTREAM_TRIES || 6));
+function makeRetryBudget() { return { left: MAX_UPSTREAM_TRIES, used: 0 }; }
+const backoff = (n) => new Promise((r) => setTimeout(r, Math.min(4000, 300 * 2 ** Math.max(0, n)) * (0.5 + Math.random() * 0.5)));
+
 /** 卡片重试时最多改写几次（1 次足够：改写后仍出卡片说明上游换了规则） */
 const INTENT_CARD_RETRIES = Math.max(0, Number(process.env.INTENT_CARD_RETRIES ?? 2));
 /** 置 0 可关闭卡片处理，退回"把卡片文案当回答"的旧行为 */
@@ -2071,7 +2183,7 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil(n));
 }
 
-async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget }) {
+async function openUpstream({ build, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal, ensureModel }) {
   let b = Math.max(MIN_BUDGET, Number(budget) || MIN_BUDGET);
   const hadAttachments = !!((imageFileIds && imageFileIds.length) || (documents && documents.length));
   let defuse = null;          // 卡片重试①：改写文本（句尾补「本轮没有附件」+ 截图→屏幕截图）
@@ -2086,7 +2198,18 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
     const rawPrompt = build(b, sink);
     const prompt = defuse ? defuse(rawPrompt) : rawPrompt;
     if (defuse && CFG.debug) console.log('[intent] 已改写触发词后重发，长度', rawPrompt.length, '→', prompt.length);
-    const { resp } = await callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm });
+    if (tries) {
+      if (tries.left <= 0) {
+        return { ok: false, status: 503, code: 'retry_exhausted',
+          msg: `本次请求已用完上游重试预算（${MAX_UPSTREAM_TRIES} 次），请稍后重试` };
+      }
+      tries.left--; tries.used++;
+    }
+    const send = () => callUpstream({ prompt, systemPrompt: sink.systemPrompt || '', model, thinking, webSearch, imageFileIds, documents, forceLlm, signal: clientSignal });
+    // 首个尝试：锁住"确保模型 → 发出去"，避免并发请求在这中间把账号级模型/思考改掉
+    const { resp } = (attempt === 0 && typeof ensureModel === 'function')
+      ? await withModelLock(async () => { try { await ensureModel(); } catch {} return send(); })
+      : await send();
     if (CFG.debug) console.log('[sink] sys=' + JSON.stringify((sink.systemPrompt||'').slice(0,60)) + ' dlgLen=' + prompt.length + ' dlgHead=' + JSON.stringify(prompt.slice(0,50)));
     // MCLOUD_DUMP_SYS=1：把这次真正发给上游的系统指令与正文全文落盘，用于逐字核对提示词。
     // 默认关闭：提示词可能含用户内容，不该默认写进日志。
@@ -2107,6 +2230,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
           const nb = nextBudget(b);
           console.warn(`[budget] 上游报超长（预算 ${b}，JSON 错误体），降级重试 → ${nb}`);
           b = nb;
+          await backoff(attempt);
           continue;
         }
       }
@@ -2177,6 +2301,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
         if (cardTries === 1) defuse = (t) => defuseIntentTriggers(t, { hasAttachments: hadAttachments });
         else forceLlm = true;
         console.warn(`[intent] 上游返回意图卡片 ${cmd}（正文/思考为空），${cardTries === 1 ? '改写文本' : 'enableForceLlm'} 重试 ${cardTries}/${INTENT_CARD_RETRIES}`);
+        await backoff(cardTries);
         continue;
       }
       console.warn(`[intent] 仍是功能推荐卡片 ${cmd}，无法绕开；本轮不产出回答`);
@@ -2192,6 +2317,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
         emptyTries++;
         forceLlm = true;                       // 绕过上游前置路由/指令层，强制走模型
         console.warn(`[empty] 上游返回空回答（finishReason=stop 且无正文），enableForceLlm 重试 ${emptyTries}/${EMPTY_RETRIES}`);
+        await backoff(emptyTries);
         continue;
       }
       console.warn(`[empty] 上游连续 ${emptyTries + 1} 次空回答，按空内容返回`);
@@ -2205,15 +2331,17 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
         const nb = nextBudget(b);
         console.warn(`[budget] 上游报「文本输入内容已超最大字符限制」（预算 ${b}），降级重试 → ${nb}`);
         b = nb;
+        await backoff(attempt);
         continue;
       }
       console.warn(`[budget] 上游报超长，已重试 ${attempt} 次仍失败（当前预算 ${b}）`);
       // 记住"这个值不行"，下次从更小的预算起步，避免每次都先撞一遍
-      lastGoodBudget.set(String(model || CFG.model || '').toLowerCase(), Math.max(MIN_BUDGET, b));
+      lastGoodBudget.set(String(resolveModel(model) || CFG.model || '').toLowerCase(), Math.max(MIN_BUDGET, b));
+      if (lastGoodBudget.size > 64) lastGoodBudget.clear();   // R7：防止被乱传的 model 名撑大
       return { ok: false, msg: '文本输入内容已超最大字符限制', status: 502, overLimit: true };
     }
     // 成功：记下这次能用的预算（降级过就记住降级后的值；没降级则清掉旧记录，允许下次再试大值）
-    const mk = String(model || CFG.model || '').toLowerCase();
+    const mk = String(resolveModel(model) || CFG.model || '').toLowerCase();
     if (b < Number(budget)) lastGoodBudget.set(mk, b);
     else lastGoodBudget.delete(mk);
     return { ok: true, rd, dec, pre, prompt, budget: b };
@@ -2225,10 +2353,10 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
  * prompt 可以是字符串，也可以是 (budget) => string 的构造函数——
  * 只有后者才能在撞上「超长」时用更小的预算重建提示词重试。
  */
-async function upstreamText(prompt, { model, thinking, webSearch, budget } = {}) {
+async function upstreamText(prompt, { model, thinking, webSearch, budget, tries } = {}) {
   const build = typeof prompt === 'function' ? prompt : () => prompt;
   const up = await openUpstream({
-    build, model, thinking, webSearch,
+    build, model, thinking, webSearch, tries,
     budget: Number(budget) || Number(process.env.SAFE_CHARS || 30000),
   });
   if (!up.ok) {
@@ -3488,7 +3616,7 @@ function mcloudParserDecode(text) {
 }
 
 // Shared routing for streaming and non-streaming responses.
-async function resolveToolTurn(text, { messages, tools, callerToolNames, model, thinking, webSearch, budget, identity = '', notice = () => {} }) {
+async function resolveToolTurn(text, { messages, tools, callerToolNames, model, thinking, webSearch, budget, tries, identity = '', notice = () => {} }) {
   if (!tools.length) return { text, calls: [] };
   const available = new Set(tools.map(t => (t.function || t).name));
   const convo = [...messages];
@@ -3502,7 +3630,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
     if (!calls.length) {
       if (round === 0 && TOOL_INTENT_RETRY && looksLikeIntendedToolUse(text, [...available])) {
         convo.push({ role: 'assistant', content: text }, { role: 'user', content: '请实际输出合法的 <tool_call>，不要仅描述操作计划。' });
-        text = await upstreamText((b, sink) => buildDialogue(convo, tools, { budget: b, sink, identity }), { model, thinking, webSearch, budget });
+        text = await upstreamText((b, sink) => buildDialogue(convo, tools, { budget: b, sink, identity }), { model, thinking, webSearch, budget, tries });
         continue;
       }
       return { text, calls: [] };
@@ -3717,6 +3845,24 @@ function parseLine(line) {
 
 const dlog = (...a) => CFG.debug && console.log('[debug]', ...a);
 
+// ---------- 并发闸门（审计 R8）----------
+// 上游一慢，本地就会堆积请求；没有上限时进程可能被自己的连接拖垮。
+// 超过 MAX_INFLIGHT 排队，队满直接 429（客户端能明确知道该重试）。
+const MAX_INFLIGHT = Math.max(1, Number(process.env.MAX_INFLIGHT || 8));
+const MAX_QUEUE = Math.max(0, Number(process.env.MAX_QUEUE || 32));
+let inflightNow = 0;
+const inflightQueue = [];
+function acquireSlot() {
+  if (inflightNow < MAX_INFLIGHT) { inflightNow++; return Promise.resolve(true); }
+  if (inflightQueue.length >= MAX_QUEUE) return Promise.resolve(false);
+  return new Promise((resolve) => inflightQueue.push(() => { inflightNow++; resolve(true); }));
+}
+function releaseSlot() {
+  inflightNow = Math.max(0, inflightNow - 1);
+  const next = inflightQueue.shift();
+  if (next) next();
+}
+
 // ---------- HTTP 服务 ----------
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -3743,6 +3889,12 @@ const server = http.createServer(async (req, res) => {
     // 目的：客户端「拉不到模型列表」这类问题，第一件事是确认请求到底有没有进来、打的是哪个路径
     //（实测 ChatBox 与 DSH/Kelivo 的差异就出在这里）。/health 轮询太吵，跳过。
     if (p !== '/health' && p !== '/') {
+      const okSlot = await acquireSlot();
+      if (!okSlot) return bad(res, 429, 'too many concurrent requests（队列已满，稍后重试）', 'rate_limit_error');
+      let slotReleased = false;
+      const releaseOnce = () => { if (!slotReleased) { slotReleased = true; releaseSlot(); } };
+      res.on('close', releaseOnce);
+      res.on('finish', releaseOnce);
       console.log(`[req] ${req.method} ${p} ua=${JSON.stringify((req.headers['user-agent'] || '').slice(0, 60))} auth=${req.headers.authorization ? 'y' : 'n'} from=${req.socket.remoteAddress || '?'}`);
     }
 
@@ -3878,8 +4030,17 @@ document.getElementById('s').onclick=async()=>{
       let buf = null;
       if (b.data) buf = Buffer.from(String(b.data).replace(/^data:[^,]*,/, ''), 'base64');
       else if (b.url) {
-        try { const r0 = await fetch(String(b.url)); buf = Buffer.from(await r0.arrayBuffer()); }
-        catch (e) { return bad(res, 400, '下载 url 失败: ' + e.message, 'invalid_request_error'); }
+        // 【2026-11-29 审计 R4】客户端可控 URL 必须限协议 + 限时 + 限量，
+        // 否则一个慢速/半开地址就能把这个连接一直挂着（代理侧没有超时）。
+        const u = String(b.url);
+        if (!/^https?:\/\//i.test(u)) return bad(res, 400, 'url 只支持 http/https', 'invalid_request_error');
+        try {
+          const r0 = await fetch(u, { signal: withTimeout(TIMEOUT_UPLOAD_MS) });
+          if (!r0.ok) throw new Error('HTTP ' + r0.status);
+          const len = Number(r0.headers.get('content-length') || 0);
+          if (len && len > 16 * 1024 * 1024) throw new Error('文件超过 16MB 上限');
+          buf = Buffer.from(await r0.arrayBuffer());
+        } catch (e) { return bad(res, 400, '下载 url 失败: ' + e.message, 'invalid_request_error'); }
       }
       if (!buf || !buf.length) return bad(res, 400, '缺少 data(base64) 或 url', 'invalid_request_error');
       try {
@@ -3895,6 +4056,15 @@ document.getElementById('s').onclick=async()=>{
     }
 
     if (p === '/v1/models' || p === '/models') {
+      // 命中最终响应体缓存：连组装和序列化都省掉（43ms → <2ms）
+      if (modelsBodyCache.body && Date.now() - modelsBodyCache.at < MODELS_BODY_TTL) {
+        res.writeHead(200, {
+          ...cors(),
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(modelsBodyCache.body),
+        });
+        return res.end(modelsBodyCache.body);
+      }
       // 优先用上游实时列表（含 defaultMode 标记当前模型），失败则退回内置表
       let upstream = null;
       try {
@@ -3965,6 +4135,16 @@ document.getElementById('s').onclick=async()=>{
       // 缺这个字段会把整份列表判为非法（表现为"获取不了模型"）。统一补固定时间戳，语义无影响。
       const MODEL_CREATED = 1764000000;
       for (const m of visible) if (m.created === undefined) m.created = MODEL_CREATED;
+      // 【2026-11-29 性能审计 #3】上游数据虽已缓存，但每次仍要重算组装 + JSON.stringify
+      //（实测 43ms/次）。这里把**最终响应体字符串**也缓存 60s，命中直接 res.end。
+      const modelsBody = JSON.stringify({
+        object: 'list',
+        data: visible,
+        source: upstream ? 'upstream' : 'builtin',
+        catalog_size: catalog.length,
+      });
+      modelsBodyCache.at = Date.now();
+      modelsBodyCache.body = modelsBody;
       return json(res, 200, {
         object: 'list',
         data: visible,
@@ -4039,6 +4219,12 @@ document.getElementById('s').onclick=async()=>{
       const body = await readBody(req);
       let messages = body.messages || (body.prompt ? [{ role: 'user', content: body.prompt }] : []);
       if (!messages.length) return bad(res, 400, 'messages is required');
+      // 本次客户端请求的上游调用预算（含工具轮与三种重试），见 MAX_UPSTREAM_TRIES
+      const tries = makeRetryBudget();
+      // 客户端断开就把上游也掐掉（审计 R3：否则客户端早走了，上游还在生成）
+      const clientAbort = new AbortController();
+      res.on('close', () => { if (!res.writableEnded) { try { clientAbort.abort(); } catch {} } });
+      const clientSignal = clientAbort.signal;
 
       // model 之后会被上游元数据里的真实模型名覆盖（客户端传的参数不生效）
       // 注意：必须声明在「清除上下文」处理之前，那里要用它填响应里的 model 字段。
@@ -4161,6 +4347,17 @@ document.getElementById('s').onclick=async()=>{
         }
       }
 
+      // 发请求前再确保一次模型/思考（在 withModelLock 临界区内调用，见审计 R1）
+      const ensureModelForSend = async () => {
+        const want = body.model ? resolveModel(body.model) : '';
+        if (!want) return;
+        if (want === currentUpstreamModel && thinkForSync === currentUpstreamThinking) return;
+        await switchModel(want, { thinking: thinkForSync });
+        currentUpstreamModel = want;
+        currentUpstreamThinking = thinkForSync;
+        console.log('[switch] 发送前复核并重切 →', want, 'thinking=' + thinkForSync);
+      };
+
       const rawTools = Array.isArray(body.tools) ? body.tools : [];
       // 过滤掉 MCP 的手机工具：它们强制走无障碍通道（需屏幕授权），且与内置工具重复
       const incoming = rawTools.filter((t) => {
@@ -4271,13 +4468,16 @@ document.getElementById('s').onclick=async()=>{
       let imageFileIds = [];
       let documents = [];
       const IMAGE_LAST_TURN_ONLY = process.env.IMAGE_LAST_TURN_ONLY !== '0';
-      let imgs = collectImages(messages, { onlyLastUser: IMAGE_LAST_TURN_ONLY });
-      const skippedAttachments = IMAGE_LAST_TURN_ONLY ? Math.max(0, collectImages(messages).length - imgs.length) : 0;
+      // R9：只扫一遍（原来这里对全量 messages 扫两次），再按"当前轮起点"切分
+      const allImgs = collectImages(messages, { withIndex: true });
+      const turnStart = currentTurnStart(messages);
+      let imgs = IMAGE_LAST_TURN_ONLY ? allImgs.filter((x) => x.mi >= turnStart) : allImgs;
+      const skippedAttachments = IMAGE_LAST_TURN_ONLY ? Math.max(0, allImgs.length - imgs.length) : 0;
       // 本轮没新附件，但用户在追问历史里的图 → 只补最近这一张。
       // 目的：既不让纯文本轮被识图模型接管，也不让"问图"的轮次撞上游的「为您推荐以下功能」。
       let followUpImage = false;
       if (!imgs.length && skippedAttachments > 0 && IMAGE_FOLLOWUP_RE.test(lastUserText || '')) {
-        const histImgs = collectImages(messages).filter((x) => x.kind !== 'file');
+        const histImgs = allImgs.filter((x) => x.kind !== 'file');
         if (histImgs.length) {
           imgs = [histImgs[histImgs.length - 1]];
           followUpImage = true;
@@ -4285,20 +4485,26 @@ document.getElementById('s').onclick=async()=>{
         }
       }
       if (imgs.length) {
-        for (const it of imgs.slice(0, 8)) {
-          if (it.kind === 'id') { imageFileIds.push(it.id); continue; }
+        // 【2026-11-29 提速】附件上传原来是一条条 await（4 张图 = 4 个往返串起来），
+        // 改成受限并发（默认 4）：多个独立文件同时传，总耗时接近最慢那一个而不是求和。
+        // 结果按原顺序回填，保证 imageFileIds/documents 的顺序与客户端给的一致。
+        const items = imgs.slice(0, 8);
+        const results = new Array(items.length);
+        const concurrency = Math.max(1, Math.min(8, Number(process.env.UPLOAD_CONCURRENCY || 4)));
+        let cursor = 0;
+        const handleOne = async (it) => {
+          if (it.kind === 'id') return { kind: 'image', id: it.id };
           if (it.kind === 'file') {
             try {
               const up = await uploadBuffer(it.buf, it.name, it.mime);
-              documents.push({ fileId: up.fileId, name: it.name, size: it.buf.length });
               console.log('[文件]', up.cached ? '命中上传缓存' : '已上传', it.name, it.buf.length, 'B →', up.fileId);
-            } catch (e) { console.error('[文件] 上传失败:', e.message); }
-            continue;
+              return { kind: 'doc', doc: { fileId: up.fileId, name: it.name, size: it.buf.length } };
+            } catch (e) { console.error('[文件] 上传失败:', e.message); return null; }
           }
           try {
             let up;
             if (it.kind === 'http') {
-              const r0 = await fetch(it.url);
+              const r0 = await fetch(it.url, { signal: withTimeout(TIMEOUT_UPLOAD_MS) });
               if (!r0.ok) throw new Error('下载图片失败: ' + r0.status);
               const ct = r0.headers.get('content-type') || 'image/png';
               const buf0 = Buffer.from(await r0.arrayBuffer());
@@ -4312,11 +4518,24 @@ document.getElementById('s').onclick=async()=>{
             } else {
               up = await uploadImage(it.url);
             }
-            imageFileIds.push(up.fileId);
             console.log('[图片]', up.cached ? '命中上传缓存' : '已上传', up.name, up.size, 'B →', up.fileId);
+            return { kind: 'image', id: up.fileId };
           } catch (e) {
             console.error('[图片] 上传失败:', e.message);
+            return null;
           }
+        };
+        const worker = async () => {
+          while (cursor < items.length) {
+            const idx = cursor++;
+            results[idx] = await handleOne(items[idx]);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+        for (const r of results) {
+          if (!r) continue;
+          if (r.kind === 'image') imageFileIds.push(r.id);
+          else if (r.kind === 'doc') documents.push(r.doc);
         }
         if (!imageFileIds.length) console.log('[图片] 全部上传失败，按纯文本处理');
         console.log('[附件] 图片=' + JSON.stringify(imageFileIds) + ' 文档=' + JSON.stringify(documents.map(d=>d.name)) + ' 来源=' + JSON.stringify(imgs.map(i => i.kind)));
@@ -4326,15 +4545,10 @@ document.getElementById('s').onclick=async()=>{
       } else if (skippedAttachments > 0) {
         console.log(`[附件] 另外忽略历史附件 ${skippedAttachments} 个`);
       }
-      if (imageFileIds.length || documents.length) {
-        // 上游只要收到附件就会把这一轮交给识图模型（豆包），且不理会 enableModelThinking。
-        // 它可能同时改动账号级模型选择，而本地缓存还以为是自己设的那个 →
-        // 后续纯文本轮次会在 60 秒核对周期内继续用豆包答。这里直接作废缓存，下一轮强制重切。
-        currentUpstreamModel = '';
-        currentUpstreamThinking = null;
-        lastModelVerifyAt = 0;
-        dlog('本轮带附件 → 已作废模型缓存，下一轮强制重新确认/切换模型');
-      }
+      // 【2026-11-29 性能审计 #1/#2】原来这里"带附件就无条件作废模型缓存"，导致每个带图轮次
+      // 之后都要再做一次核对（P50 547ms）+ 可能的切换（P50 302ms，尾部 4.2s），全压在生成前。
+      // 实测带图轮的实际模型通常仍是用户选的那个（上游只是把这一轮交给识图模型处理附件），
+      // 所以改成**看响应里的真实模型是否漂移**再决定作废 —— 见两处 realModelSeen 出口。
 
       // 本地文件直传：当前用户消息点名过的文件，直接读盘上传成文档附件，
       // 让上游一次读全文，省掉客户端用 read 工具分页取的多轮往返。
@@ -4348,7 +4562,19 @@ document.getElementById('s').onclick=async()=>{
             const st = fs.statSync(abs);
             if (!st.isFile() || st.size === 0 || st.size > LOCAL_FILE_MAX) continue;
             const buf = fs.readFileSync(abs);
-            const name = path.basename(abs);
+            const textLen = buf.toString('utf8').length;
+            if (textLen > LOCAL_DOC_MAX_CHARS) {
+              console.log(`[本地文件] 跳过直传（${textLen} 字 > 上限 ${LOCAL_DOC_MAX_CHARS}），交给工具分页读:`, abs);
+              continue;
+            }
+            // 【2026-11-29 实测】上游只把 md/txt 这类当"文档"，把 .mjs/.js/.py 直接当文档附件
+            // 会回「文件格式不支持」。所以非文档类统一以 .txt 上传：内容不变，模型照样能读，
+            // 云端名字也能看出原本是代码文件（原 stem 保留）。
+            const base = path.basename(abs);
+            const docSafe = /\.(?:md|markdown|txt|csv|tsv|log|json|ya?ml)$/i.test(base)
+              ? base
+              : base.replace(/\.[^.]+$/, '') + '.txt';
+            const name = docSafe;
             const up = await uploadBuffer(buf, name, mimeOfName(name));
             documents.push({ fileId: up.fileId, name, size: buf.length });
             localAttached.push(name);
@@ -4361,7 +4587,8 @@ document.getElementById('s').onclick=async()=>{
       // 开流 + 超长自动降级：openUpstream 会在**尚未向客户端写任何字节**时预读首帧，
       // 命中「文本输入内容已超最大字符限制」就把预算折半重建提示词重试（最多 BUDGET_RETRIES 次）。
       const upRes = await openUpstream({
-        build: buildPrompt, model, thinking, webSearch, imageFileIds, documents, budget,
+        build: buildPrompt, model, thinking, webSearch, imageFileIds, documents, budget, tries, clientSignal,
+        ensureModel: ensureModelForSend,
       });
       if (!upRes.ok) {
         if (!stream) return bad(res, upRes.status || 502, upRes.msg, 'upstream_error');
@@ -4410,9 +4637,16 @@ document.getElementById('s').onclick=async()=>{
         // 上游报错但已有部分内容：把错误接在正文后面，不要静默丢弃
         if (err) out += `${out ? '\n\n' : ''}[上游错误] ${err}`;
         if (realModelSeen) dlog('真实模型:', realModelSeen, '→', model);
+        if (realModelSeen && realModelSeen !== model) {
+          // 只有真漂移了才让下一轮重新核对/切换（避免每轮都白付一次 500ms+ 的往返）
+          currentUpstreamModel = '';
+          currentUpstreamThinking = null;
+          lastModelVerifyAt = 0;
+          console.log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
+        }
         dlog('非流式汇总 out 长度:', out.length, 'err:', err || '(无)');
 
-        const resolved = await resolveToolTurn(out, { messages, tools: machineTask ? [] : tools, callerToolNames, model, thinking, webSearch, budget, identity });
+        const resolved = await resolveToolTurn(out, { messages, tools: machineTask ? [] : tools, callerToolNames, model, thinking, webSearch, budget, tries, identity });
         out = (tools.length && !machineTask && (resolved.calls.length || hasToolMarkup(resolved.text)))
           ? cutToolNoise(resolved.text)
           : resolved.text;
@@ -4611,17 +4845,37 @@ document.getElementById('s').onclick=async()=>{
         if (buf) eatLine(buf);
       };
 
+      let streamError = null;
       try {
         await readLoop();
+        if (realModelSeen && realModelSeen !== model) {
+          currentUpstreamModel = '';
+          currentUpstreamThinking = null;
+          lastModelVerifyAt = 0;
+          console.log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
+        }
       } catch (e) {
-        chunk({ content: `\n[proxy error] ${e.message}` });
+        // 【审计 R5】原来把 `[proxy error]` 写进正文、再照常发 finish_reason:stop，
+        // 客户端看到的是"答到一半 + 一段错误文字 + 正常结束"，无法区分失败。
+        // 现在改为结构化错误帧 + [DONE]，不伪装成 stop。
+        streamError = e;
+      }
+      if (streamError) {
+        const code = /timeout|aborted|abort/i.test(String(streamError.message || '')) ? 'upstream_timeout' : 'upstream_stream_error';
+        console.warn('[stream] 上游中断：', streamError.message, '→ 返回结构化错误帧');
+        try {
+          send({ id, object: 'chat.completion.chunk', created, model,
+            error: { message: '上游中断：' + streamError.message, type: 'upstream_error', code } });
+          res.write('data: [DONE]\n\n');
+        } catch {}
+        return res.end();
       }
 
       sendRole();   // 兜底：空回答时也要有 role 帧
       // 收尾：正文已边流边发，这里只处理工具调用与尾巴
       if (fullText) {
         if (tools.length && !machineTask && !loopTripped) {
-          const resolved = await resolveToolTurn(fullText, { messages, tools, callerToolNames, model, thinking, webSearch, budget, identity,
+          const resolved = await resolveToolTurn(fullText, { messages, tools, callerToolNames, model, thinking, webSearch, budget, tries, identity,
             notice: text => { if (text) chunk({ content: text }); } });
           if (identityQuestion) resolved.text = normalizeIdentityAnswer(resolved.text, model);
           const rest = resolved.text && resolved.text.startsWith(emitted)
@@ -4698,10 +4952,13 @@ document.getElementById('s').onclick=async()=>{
   }
 });
 
-function sseError(res, msg, model, id, created) {
+function sseError(res, msg, model, id, created, code = 'upstream_error') {
   res.writeHead(200, { ...cors(), 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
-  res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content: `[上游错误] ${msg}` }, finish_reason: null }] })}\n\n`);
-  res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+  // 【审计 R5】保留一行人类可读文本（兼容只读 content 的客户端），
+  // 但同时给出结构化 error 字段，并且**不再补 finish_reason:'stop'** —— 那会让失败看起来像正常结束。
+  res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model,
+    choices: [{ index: 0, delta: { content: `[上游错误] ${msg}` }, finish_reason: null }],
+    error: { message: msg, type: 'upstream_error', code } })}\n\n`);
   res.write('data: [DONE]\n\n');
   res.end();
 }
@@ -4766,6 +5023,22 @@ function isAuth(req) {
 refreshUpstreamModels(true).catch(() => {});
 // 启动时若只给了 Authorization，自动补齐 userId（不阻塞监听）
 ensureUserId().catch(() => {});
+// 【2026-11-29 审计 R6】任何漏网异常都不该让进程"半死不活"：
+// 记录后退出，由 start.sh 重新拉起（比带着坏状态继续服务安全）。
+process.on('uncaughtException', (e) => {
+  console.error('[fatal] uncaughtException:', e && (e.stack || e.message || e));
+  setTimeout(() => process.exit(1), 50);
+});
+process.on('unhandledRejection', (e) => {
+  console.error('[fatal] unhandledRejection:', e && (e.stack || e.message || e));
+  setTimeout(() => process.exit(1), 50);
+});
+
+server.on('error', (e) => {
+  console.error('[fatal] server error:', e && e.message);
+  process.exit(1);
+});
+
 server.listen(CFG.port, CFG.host, () => {
   console.log(`mcloud-ai-proxy v2 on http://${CFG.host}:${CFG.port}`);
   console.log(`  auth  : ${CFG.authorization ? '已配置' : '❌ 缺 account/realToken'}`);
