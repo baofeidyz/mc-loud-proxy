@@ -502,7 +502,15 @@ const json = (res, code, obj) => {
     clean(obj);
   } catch {}
   const b = JSON.stringify(obj);
-  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(b) });
+  // 【必须带 CORS】ChatBox 这类客户端是 WebView/Capacitor 壳，等价浏览器环境：
+  // 响应缺少 access-control-allow-origin 会被判为跨域失败，表现为「获取不了模型」，
+  // 而 DSH / Kelivo 是原生 HTTP 客户端、不校验 CORS，所以只有 ChatBox 出问题。
+  // 之前这里只写了 content-type / content-length（SSE 分支有 cors()，JSON 分支漏了）。
+  res.writeHead(code, {
+    ...cors(),
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(b),
+  });
   res.end(b);
 };
 const bad = (res, code, msg, type = 'invalid_request_error') =>
@@ -3570,6 +3578,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (CFG.apiKey && !isAuth(req)) return bad(res, 401, 'invalid proxy api key', 'authentication_error');
 
+    // 【访问日志】只记一行：方法、路径、UA 前 60 字、是否带 Authorization、来源地址。
+    // 目的：客户端「拉不到模型列表」这类问题，第一件事是确认请求到底有没有进来、打的是哪个路径
+    //（实测 ChatBox 与 DSH/Kelivo 的差异就出在这里）。/health 轮询太吵，跳过。
+    if (p !== '/health' && p !== '/') {
+      console.log(`[req] ${req.method} ${p} ua=${JSON.stringify((req.headers['user-agent'] || '').slice(0, 60))} auth=${req.headers.authorization ? 'y' : 'n'} from=${req.socket.remoteAddress || '?'}`);
+    }
+
     if (p === '/' || p === '/health') {
       return json(res, 200, {
         ok: true,
@@ -3781,6 +3796,10 @@ document.getElementById('s').onclick=async()=>{
       // 九天大模型：models.dev 无对应 id，且用户 2026-11-20 明确要求下架，不再对外提供。
       // （resolveModel 仍认 jiutian，老客户端手里的旧配置不会立刻断。）
       const visible = list.filter((m) => m.id !== 'jiutian');
+      // OpenAI 规范里 model 对象带 created；有些客户端（ChatBox 等）按官方类型解析时
+      // 缺这个字段会把整份列表判为非法（表现为"获取不了模型"）。统一补固定时间戳，语义无影响。
+      const MODEL_CREATED = 1764000000;
+      for (const m of visible) if (m.created === undefined) m.created = MODEL_CREATED;
       return json(res, 200, {
         object: 'list',
         data: visible,
