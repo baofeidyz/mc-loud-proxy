@@ -155,8 +155,6 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 {"role":"tool","tool_call_id":"call_xxx","name":"read","content":"文件内容"}
 ```
 
-> 完整实现说明（时序、清单压缩、解析兼容、执行归属、多轮与预算）见 [docs/tool-calling.md](docs/tool-calling.md)。
-
 #### 工具是怎么实现的（内部机制）
 
 上游没有原生 `tools`，所以整条链路是"提示词 + 标记 + 代理解析"：
