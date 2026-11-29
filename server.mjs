@@ -3576,7 +3576,15 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(204, cors());
       return res.end();
     }
-    if (CFG.apiKey && !isAuth(req)) return bad(res, 401, 'invalid proxy api key', 'authentication_error');
+    // 【2026-11-29】鉴权按作用域生效，不再是"设了就全区拦"。
+    // 原实现把校验放在入口，导致设了 apiKey 后连本机 TokenCatcher 推 /setup 都 401，
+    // 反过来又逼着用户不敢开鉴权（端口对局域网裸奔）。现在只护 OpenAI 面：
+    //   /v1/*、/chat/completions、/models、/files、/raw，以及 POST / 与 POST /v1 这两个对话别名。
+    //   /health 放行（探活不需要密钥，但不含任何凭据）；/setup 与 /admin/token 各自另有
+    //   回环 / x-admin-token 保护，不叠加 apiKey，避免把取令牌链路卡死。
+    // 需要"全路由都要密钥"的老行为时设 AUTH_ALL=1。
+    if (CFG.apiKey && needsApiKey(p, req.method) && !isAuth(req))
+      return bad(res, 401, 'invalid proxy api key', 'authentication_error');
 
     // 【访问日志】只记一行：方法、路径、UA 前 60 字、是否带 Authorization、来源地址。
     // 目的：客户端「拉不到模型列表」这类问题，第一件事是确认请求到底有没有进来、打的是哪个路径
@@ -3592,6 +3600,8 @@ const server = http.createServer(async (req, res) => {
         service: 'mcloud-ai-proxy',
         version: 2,
         authorizationConfigured: !!CFG.authorization,
+        apiKeyConfigured: !!CFG.apiKey,
+        authScope: CFG.apiKey ? (AUTH_ALL ? 'all' : 'openai-only') : 'off',
         tokenExpiresAt: parseAuthorization(CFG.authorization)?.expiresAt || null,
         userIdConfigured: !!CFG.userId,
         baseUrl: CFG.baseUrl,
@@ -4528,6 +4538,16 @@ const cors = () => ({
   'access-control-allow-headers': '*',
   'access-control-allow-methods': 'GET,POST,OPTIONS',
 });
+
+const AUTH_ALL = process.env.AUTH_ALL === '1';
+/** 这个路由要不要 apiKey。见入口处的注释。 */
+function needsApiKey(p, method) {
+  if (AUTH_ALL) return true;
+  if (p === '/health' || p === '/setup' || p === '/admin/token') return false;
+  if (p === '/') return method === 'POST';          // POST / 是对话别名；GET / 是健康页
+  if (p === '/v1' || p === '/models' || p === '/files' || p === '/raw') return true;
+  return p.startsWith('/v1/') || p === '/chat/completions';
+}
 
 function isAuth(req) {
   const h = (req.headers.authorization || '').trim();

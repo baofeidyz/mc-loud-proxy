@@ -113,7 +113,7 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 | `baseUrl` | 上游地址，默认 `https://ai.yun.139.com` |
 | `model` | 默认模型，默认 `huoshan_deepseek_v4_1_flash` |
 | `port` / `host` | 监听地址，默认 `8787` / `127.0.0.1` |
-| `apiKey` | 设置后**所有路由**都要带 `Authorization: Bearer <apiKey>`（含 `/health`、`/v1/models`、`/setup`，是请求入口统一校验，不是只护 `/v1`） |
+| `apiKey` | 设置后 OpenAI 面需要 `Authorization: Bearer <apiKey>`：`/v1/*`、`/models`、`/chat/completions`、`/files`、`/raw`、`POST /v1`、`POST /`。`/health` 与 `/setup` **不校验**（`/setup` 另有回环与 `x-admin-token` 保护，避免设了密钥后取令牌链路被卡死）。需要“全路由都要密钥”时设 `AUTH_ALL=1` |
 | `adminToken` | 设置后启用 `POST /admin/token` 与 `/setup` 的跨机访问 |
 | `sourceChannel` | 上游渠道号，默认 `101` |
 | `debug` | 打印请求体、对话与上游模型 |
@@ -130,7 +130,7 @@ Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机�
 | GET | `/v1/models` | 模型清单（优先上游实时列表） |
 | POST | `/v1/chat/completions` | 对话，支持 `tools`、`stream`、`reasoning_effort` |
 | POST | `/v1/files` | 上传文件，返回 `fileId` |
-| GET/POST | `/setup` | 接收令牌并写回配置（POST 默认仅回环地址，跨机需 `x-admin-token`；设了 `apiKey` 时本机请求也要带 Bearer） |
+| GET/POST | `/setup` | 接收令牌并写回配置（POST 默认仅回环地址，跨机需 `x-admin-token`；不受 `apiKey` 限制，取令牌链路不会被密钥卡死） |
 | POST | `/admin/token` | 更新 Authorization（需 `x-admin-token`） |
 | POST | `/raw` | 调试：原样打印上游 SSE 并落盘 |
 
@@ -203,6 +203,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 | `UPLOAD_CACHE_TTL_MS` | `21600000` | 上传结果（按内容 sha256）缓存时长，6 小时 |
 | `INTENT_CARD_RETRIES` | `2` | 上游返回意图卡片时的重试次数 |
 | `INTENT_CARD_DEFUSE` | 开 | `0` 关闭意图卡片改写重试 |
+| `AUTH_ALL` | 关 | `1` 时 `apiKey` 覆盖**所有**路由（含 `/health`、`/setup`），旧行为 |
 
 ---
 
@@ -220,6 +221,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 
 - `config.json` 含账号与令牌，**已在 `.gitignore` 中，不要提交**
 - `/admin/token` 能改上游凭据，务必设随机 `adminToken`，且不要把端口暴露到公网
+- 局域网/公网可达时请设 `apiKey`（`config.json` 里加一项即可，或 `PROXY_KEY` 环境变量）：只护 OpenAI 面，取令牌的 `/setup` 不受影响。所有客户端都要填同一个 key；启好了看 `/health` 的 `authScope` 字段应为 `openai-only`
 - 本项目通过非公开接口访问上游，仅供个人学习与自用，请自行评估账号风险
 - TokenCatcher 是 debug 签名 APK，只向 `127.0.0.1` 推送，不要改成本机以外的地址
 
