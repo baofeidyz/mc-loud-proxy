@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "TokenCatcher",
+  "version": "1.0",
+  "description": "截获云盘（灵犀）登录令牌并推送到本机 mc-loud-proxy 的 /setup",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://yun.139.com/*"],
+      "js": ["inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://yun.139.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "background": { "service_worker": "background.js" },
+  "options_page": "options.html",
+  "action": { "default_title": "TokenCatcher — 点开选项配置推送地址" }
+}

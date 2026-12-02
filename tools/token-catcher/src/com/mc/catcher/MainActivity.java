@@ -1,13 +1,18 @@
 package com.mc.catcher;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.TextView;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.Toast;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -17,7 +22,9 @@ public class MainActivity extends Activity {
 
     private static final String HOME = "https://yun.139.com/w/#/";
     private WebView wv;
-    private TextView tip;
+    private SharedPreferences prefs;
+    // 失败提示节流：同一批钩子可能对同一个令牌触发多次 forward，别刷屏
+    private long lastFailToast;
 
     private static final String JS =
         "javascript:(function(){"
@@ -67,42 +74,94 @@ public class MainActivity extends Activity {
                 v.loadUrl(JS);
             }
         });
-        setContentView(wv);
+        // 顶部一行：推送地址 + adminToken（跨机推送时必填），改完立即保存
+        prefs = getSharedPreferences("push", MODE_PRIVATE);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        EditText addrBox = box(prefs.getString("addr", "http://127.0.0.1:8787"), "推送地址");
+        EditText admBox = box(prefs.getString("adminToken", ""), "adminToken（跨机必填）");
+        bar.addView(addrBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(admBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        watch(addrBox, "addr");
+        watch(admBox, "adminToken");
+        wv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(bar);
+        root.addView(wv);
+        setContentView(root);
         wv.loadUrl(HOME);
         Toast.makeText(this, "已启动，登录后自动抓取", Toast.LENGTH_LONG).show();
     }
 
+    private EditText box(String v, String hint) {
+        EditText e = new EditText(this);
+        e.setText(v);
+        e.setHint(hint);
+        e.setTextSize(11f);
+        e.setSingleLine(true);
+        return e;
+    }
+
+    private void watch(final EditText e, final String key) {
+        e.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                prefs.edit().putString(key, s.toString().trim()).apply();
+            }
+            public void afterTextChanged(Editable s) {}
+        });
+    }
+
     private void forward(final String payload) {
+        final String addr = prefs.getString("addr", "http://127.0.0.1:8787").replaceAll("/+$", "");
+        final String adm = prefs.getString("adminToken", "");
         new Thread(new Runnable() {
             public void run() {
                 HttpURLConnection c = null;
                 try {
-                    URL u = new URL("http://127.0.0.1:8787/setup");
+                    URL u = new URL(addr + "/setup");
                     c = (HttpURLConnection) u.openConnection();
                     c.setRequestMethod("POST");
                     c.setDoOutput(true);
                     c.setConnectTimeout(4000);
                     c.setReadTimeout(8000);
                     c.setRequestProperty("Content-Type", "application/json");
+                    // 推到本机之外的代理时，服务端要求 x-admin-token（server.mjs /setup 校验）
+                    if (adm.length() > 0) c.setRequestProperty("x-admin-token", adm);
                     String body = "{\"text\":" + quote(payload) + "}";
                     OutputStream os = c.getOutputStream();
                     os.write(body.getBytes("UTF-8"));
                     os.close();
-                    int code = c.getResponseCode();
+                    final int code = c.getResponseCode();
                     if (code == 200) {
                         runOnUiThread(new Runnable() {
                             public void run() {
                                 Toast.makeText(MainActivity.this, "令牌已写入代理 ✓", Toast.LENGTH_LONG).show();
                             }
                         });
+                    } else {
+                        fail("推送失败 HTTP " + code + (code == 403 ? "（跨机需填 adminToken）" : ""));
                     }
                 } catch (Exception e) {
-                    // 登录前没有令牌属于正常情况，静默处理，避免刷屏
+                    fail("推送失败: " + e.getMessage());
                 } finally {
                     if (c != null) c.disconnect();
                 }
             }
         }).start();
+    }
+
+    /** forward 只在真的抓到令牌时才会被调用，失败必须让用户知道，但要做节流防刷屏 */
+    private void fail(final String msg) {
+        long now = System.currentTimeMillis();
+        if (now - lastFailToast < 5000) return;
+        lastFailToast = now;
+        runOnUiThread(new Runnable() {
+            public void run() {
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+            }
+        });
     }
 
     private static String quote(String s) {

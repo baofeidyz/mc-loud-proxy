@@ -53,14 +53,23 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 云盘 AI 接口需要 `Authorization: Basic base64("<前缀>:手机号:令牌")`，令牌只出现在登录响应里一次。前缀 `mobile:`（本代理自己生成时用它）与 `pc:` 实测都可用；`/setup` 粘整串时两种前缀都认。
 
-### 推荐：TokenCatcher（手机，全自动）
+### 推荐：TokenCatcher（全自动）
+
+**Chrome 扩展版**（电脑上用，代理与本机同机时最顺）：
+
+1. Chrome 打开 `chrome://extensions`，右上角开「开发者模式」
+2. 「加载已解压的扩展程序」→ 选 `tools/token-catcher/chrome/` 目录
+3. 扩展「选项」里确认推送地址（默认 `http://127.0.0.1:8787`）并填 `adminToken`
+4. 在扩展的窗口里打开云盘网页版登录一次，扩展图标出现 ✓ 即完成
+
+**APK 版**（手机 Termux 场景）：
 
 1. 安装 `tools/token-catcher/TokenCatcher.apk`（debug 签名，需允许未知来源）
-2. 打开，等页面加载
+2. 打开，等页面加载（地址可改、跨机需填 adminToken）
 3. 手机号 + 验证码登录
 4. 看到「令牌已写入代理 ✓」即完成
 
-它加载网页版登录页，注入钩子截获登录响应里的 `token` 和手机号，POST 给本机 `/setup`。推送地址固定 `127.0.0.1:8787`，所以**代理必须跑在同一台手机上**。
+它加载网页版登录页，注入钩子截获登录响应里的 `token` 和手机号，POST 给本机 `/setup`。推送地址默认 `127.0.0.1:8787`，代理跑在别的机器时可在 App 顶部输入框改成 `http://<主机IP>:8787` 并填 `adminToken`（跨机推送必须，服务端校验 `x-admin-token`）。
 
 源码和构建脚本在 `tools/token-catcher/`，`bash build.sh` 可自行出包。
 
@@ -85,7 +94,7 @@ start.cmd
 # 状态： start.cmd status
 ```
 
-Windows 上 TokenCatcher 用不了（它推的是 `127.0.0.1`，指手机本机），改用 `/setup` 手动粘贴。
+Windows 上 TokenCatcher 装不了，但可以在手机上装它、把推送地址改成 `http://<电脑IP>:8787` 并填 `adminToken` 来远程灌令牌；不改就走 `/setup` 手动粘贴。
 
 **Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 系列——它们依赖 Android 的 `pm` / `am` / `dumpsys`。其余能力不受影响。
 
@@ -306,7 +315,7 @@ OpenAI 的 `file` / `input_file` 片段可以直接用，代理会把文件上�
 - `/admin/token` 能改上游凭据，务必设随机 `adminToken`，且不要把端口暴露到公网
 - 局域网/公网可达时请设 `apiKey`（`config.json` 里加一项即可，或 `PROXY_KEY` 环境变量）：只护 OpenAI 面，取令牌的 `/setup` 不受影响，同机客户端默认免校验。**外部设备**（PC 上的 ChatBox、别的手机）必须填同一个 key；启好了看 `/health` 的 `authScope`/`authLoopbackExempt` 两个字段
 - 本项目通过非公开接口访问上游，仅供个人学习与自用，请自行评估账号风险
-- TokenCatcher 是 debug 签名 APK，只向 `127.0.0.1` 推送，不要改成本机以外的地址
+- TokenCatcher 是 debug 签名 APK，推送地址默认 `127.0.0.1`；改成其他地址走的是明文 HTTP，只在可信网络里用，且代理侧必须已设 `adminToken`
 
 ---
 
