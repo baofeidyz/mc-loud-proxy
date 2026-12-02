@@ -1,0 +1,28 @@
+services:
+  mc-loud-proxy:
+    image: baofeidyz/mc-loud-proxy:latest   # 或 build: .
+    container_name: mc-loud-proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"   # 只绑宿主机回环；要给局域网设备用就改成 "8787:8787"
+    environment:
+      HOST: 0.0.0.0
+      # ---- 安全（强烈建议都设随机长串）----
+      PROXY_KEY: "change-me-random-long-string"   # OpenAI 面 Bearer key
+      ADMIN_TOKEN: "change-me-another-random"     # /setup 与 /admin/token 跨机访问凭证
+      # ---- 可选 ----
+      # MCLOUD_AUTHORIZATION: ""                  # 也可以直接灌令牌，优先级高于 config.json
+      # MCLOUD_MODEL: huoshan_deepseek_v4_1_flash
+      # LOCAL_ROOT: /data/files                   # 本地文件直传功能的根目录
+      TZ: Asia/Shanghai
+    volumes:
+      - proxy-data:/app              # config.json / logs 等全部落这里，持久化
+      # - ./files:/data/files:ro     # 可选：给「本地文件直传」喂文件
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  proxy-data:

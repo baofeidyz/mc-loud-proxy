@@ -1,0 +1,16 @@
+.git
+logs
+server.log
+config.json
+config.json.tmp
+identity.txt
+app-labels.json
+.pid
+node_modules
+tools
+docs
+Dockerfile
+docker-compose.yml
+.dockerignore
+*.md
+*.apk
