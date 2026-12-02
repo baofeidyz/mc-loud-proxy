@@ -98,6 +98,38 @@ Windows 上 TokenCatcher 装不了，但可以在手机上装它、把推送地�
 
 **Windows 上不可用的内置工具**：`open_app`、`list_apps`、读 mod jar 的 `javap` 系列——它们依赖 Android 的 `pm` / `am` / `dumpsys`。其余能力不受影响。
 
+---
+
+## Docker 部署
+
+镜像已发布到 Docker Hub（`amd64` / `arm64` 双架构）：
+
+```bash
+docker run -d --name mc-loud-proxy -p 127.0.0.1:8787:8787 --restart unless-stopped \
+  -e HOST=0.0.0.0 \
+  -e PROXY_KEY=随机长串 \
+  -e ADMIN_TOKEN=另一随机串 \
+  -v mc-loud-proxy-data:/app \
+  baofeidyz/mc-loud-proxy:latest
+```
+
+或用仓库里的 `docker-compose.yml`（先改掉两个 `change-me` 占位串，再 `docker compose up -d`）。
+
+| 要点 | 说明 |
+|---|---|
+| 数据持久化 | 镜像只含代码；`config.json`（含令牌）、`logs/` 等落在 `/app` 数据卷，升级镜像不丢数据 |
+| 必设 `PROXY_KEY` | 端口映射后**回环豁免不生效**（容器看到的来源 IP 是网关，不是 127.0.0.1），OpenAI 面必须带 `Bearer <PROXY_KEY>` |
+| 必设 `ADMIN_TOKEN` | Chrome 扩展 / TokenCatcher 跨机推送 `/setup` 都要它（非回环来源强制校验 `x-admin-token`） |
+| 端口绑定 | 上面的 `-p 127.0.0.1:8787:8787` 只绑宿主机回环；要给局域网设备用改成 `-p 8787:8787` 并保持 `PROXY_KEY` 强度 |
+| 健康检查 | `curl http://127.0.0.1:8787/health`，容器内置 HEALTHCHECK 定期探活 |
+
+本地构建双架构镜像：
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t baofeidyz/mc-loud-proxy:latest -t baofeidyz/mc-loud-proxy:<日期> --push .
+```
+
 > `open_app` 的中文名解析依赖 `app-label.mjs`（解析 APK 里的 AndroidManifest / resources.arsc）。
 > 少了这个文件会退化成"只认包名"，表现为「找不到应用」。启动 Activity 也是从 APK 的
 > `<activity>` + MAIN/LAUNCHER 解析出来的——`am start -p <pkg>` 在 Termux 上必然失败，必须用 `-n`。
@@ -327,7 +359,9 @@ app-label.mjs               APK 解析（中文应用名 / 启动 Activity），
 start.sh                    Android/Termux 启动脚本
 start.ps1 / start.cmd       Windows 启动脚本
 config.example.json         配置模板
-tools/token-catcher/        取令牌用的 WebView 壳（APK + 源码 + build.sh）
+Dockerfile / docker-entrypoint.sh / docker-compose.yml
+                            Docker 打包与编排（镜像 baofeidyz/mc-loud-proxy）
+tools/token-catcher/        取令牌：Chrome 扩展（chrome/）与 APK（源码 + build.sh）
 ```
 
 ---
