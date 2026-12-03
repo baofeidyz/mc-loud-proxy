@@ -3984,6 +3984,658 @@ function releaseSlot() {
   if (next) next();
 }
 
+// ---------- OpenAI Responses API（/v1/responses）----------
+// 上游只有自家的对话接口，本代理对外一直是 chat completions。Codex CLI 这类客户端写死了
+// Responses 协议，这里做一层纯协议翻译，不引入新依赖：
+//   Responses 请求 → 折成 chat/completions 请求 → 经回环发给自己（模型切换、工具解析、
+//   身份层、上下文预算、客户端断连处理全部复用）→ 把 chat 流翻回 Responses 事件流。
+// 无状态、不落盘：store / previous_response_id 只在进程内保留一小段时间（RESP_STORE）。
+// 上游没有的能力（联网搜索、代码解释器、加密推理内容）不实现：不认识的输入项忽略，不认识的工具类型丢弃。
+const RESP_STORE = new Map();
+const RESP_STORE_MAX = 100;
+const RESP_STORE_TTL_MS = 2 * 60 * 60 * 1000;
+const respId = (prefix) => prefix + crypto.randomBytes(12).toString('hex');
+const RESP_INTERNAL = crypto.randomBytes(16).toString('hex');   // 回环请求的防伪标记，见入口处的并发闸门
+
+/** Responses 的内容段 → chat 的 content。全是文本时压成字符串（提示词组装走的是同一条路）。 */
+function respPartsToChat(parts) {
+  if (typeof parts === 'string') return parts;
+  if (!Array.isArray(parts)) return parts == null ? '' : String(parts);
+  const out = [];
+  for (const part of parts) {
+    if (typeof part === 'string') { out.push({ type: 'text', text: part }); continue; }
+    if (!part || typeof part !== 'object') continue;
+    const image = (url) => url && out.push({ type: 'image_url', image_url: { url } });
+    if (/text$/.test(part.type || 'text')) out.push({ type: 'text', text: String(part.text ?? '') });
+    else if (part.type === 'input_image' || part.type === 'image_url') {
+      image(typeof part.image_url === 'string' ? part.image_url : part.image_url?.url || part.url || (part.file_data ? `data:${part.mime_type || 'image/png'};base64,${part.file_data}` : ''));
+    } else if (part.type === 'input_file') {
+      const b64 = String(part.file_data || '').replace(/^data:[^;]*;base64,/, '');
+      if (b64 && /^image\//.test(part.mime_type || '')) image(part.file_data.startsWith('data:') ? part.file_data : `data:${part.mime_type};base64,${b64}`);
+      else if (b64) {
+        // 文本附件把内容带上；二进制的（PDF、压缩包…）上游也读不了，只留个说明
+        let text = '';
+        try { text = Buffer.from(b64, 'base64').toString('utf8'); } catch (e) {}
+        // 判二进制：类型或扩展名不像文本（PDF、压缩包…），或解码后夹着控制字符
+        const mime = String(part.mime_type || '');
+        const textual = /^(?:text\/|application\/(?:json|xml|javascript|x-www-form-urlencoded|yaml|csv|md)\b)/i.test(mime)
+          || /\.(?:csv|txt|md|json|xml|js|ts|py|log)$/i.test(part.filename || '');
+        const binary = !text || (!textual && !!mime) || /[\x00-\x08\x0e-\x1f]/.test(text);
+        out.push({ type: 'text', text: `【附件 ${part.filename || ''}】${binary ? '（二进制内容未提供）' : '\n' + text}` });
+      } else if (part.filename) out.push({ type: 'text', text: `【附件 ${part.filename}（内容未提供）】` });
+    }
+  }
+  return out.every((x) => x.type === 'text') ? out.map((x) => x.text).join('') : out;
+}
+
+/** 一条工具调用（chat 的 tool_calls 项）。custom 工具在上游那边是「只有一个 input 字符串参数的函数」。 */
+function respCallToChat(call_id, name, args, custom) {
+  return { id: call_id, type: 'function', function: { name: String(name || ''), arguments: custom ? JSON.stringify({ input: args ?? '' }) : (args == null ? '{}' : String(args)) } };
+}
+
+/** Responses 的 input → chat 的 messages。 */
+function respInputToMessages(input) {
+  const items = typeof input === 'string' ? [{ role: 'user', content: input }] : Array.isArray(input) ? input : [];
+  const messages = [];
+  const push = (m) => {
+    // 连续的工具调用并进同一条 assistant 消息（chat 的标准形状：一条 assistant 带多个 tool_calls）
+    if (m.role === 'assistant' && m.tool_calls && !m.content) {
+      const last = messages[messages.length - 1];
+      if (last && last.role === 'assistant' && Array.isArray(last.tool_calls)) { last.tool_calls.push(...m.tool_calls); return; }
+    }
+    if ((m.content === '' || m.content == null) && !m.tool_calls?.length) return;
+    messages.push(m);
+  };
+  for (const raw of items) {
+    if (typeof raw === 'string') { push({ role: 'user', content: raw }); continue; }
+    if (!raw || typeof raw !== 'object') continue;
+    const type = raw.type || 'message';
+    if (type === 'message') {
+      const role = raw.role === 'assistant' ? 'assistant' : (raw.role === 'system' || raw.role === 'developer') ? 'system' : 'user';
+      push({ role, content: respPartsToChat(raw.content) });
+    } else if (type === 'function_call' || type === 'custom_tool_call') {
+      push({ role: 'assistant', content: null, tool_calls: [respCallToChat(raw.call_id || raw.id, raw.name, type === 'custom_tool_call' ? raw.input : raw.arguments, type === 'custom_tool_call')] });
+    } else if (type === 'function_call_output') {
+      push({ role: 'tool', tool_call_id: raw.call_id || raw.id, content: typeof raw.output === 'string' ? raw.output : JSON.stringify(raw.output ?? '') });
+    }
+    // reasoning / item_reference：上一轮的思考项，本代理不保留，忽略
+  }
+  return messages;
+}
+
+/** Responses 的 tools → chat 的 tools；返回 chat 形状与「哪些是 custom 工具」。 */
+function respToolsToChat(tools) {
+  const out = [];
+  const custom = new Set();
+  const add = (t) => {
+    if (t.type === 'function') {
+      out.push({ type: 'function', function: { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } } });
+    } else if (t.type === 'custom' || t.type === 'grammar') {
+      custom.add(t.name);
+      out.push({ type: 'function', function: { name: t.name, description: t.description || '', parameters: { type: 'object', properties: { input: { type: 'string', description: '工具的原始文本输入' } }, required: ['input'] } } });
+    }
+    // web_search / code_interpreter / local_shell 等内置工具上游没有，丢弃
+  };
+  for (const t of Array.isArray(tools) ? tools : []) {
+    if (!t || typeof t !== 'object') continue;
+    // namespace 是 Codex 对一组工具的分组（如 multi_agent_v1）：把里面的工具平铺出来
+    if (t.type === 'namespace' && Array.isArray(t.tools)) { for (const sub of t.tools) if (sub && typeof sub === 'object') add(sub); continue; }
+    add(t);
+  }
+  return { tools: out, custom };
+}
+
+/** Responses 请求 → chat/completions 请求。 */
+function respRequestToChat(body, priorMessages) {
+  const messages = [...priorMessages];
+  if (typeof body.instructions === 'string' && body.instructions) messages.push({ role: 'system', content: body.instructions });
+  messages.push(...respInputToMessages(body.input));
+  const { tools, custom } = respToolsToChat(body.tools);
+  const chat = { model: body.model, messages, stream: true };
+  if (tools.length) {
+    chat.tools = tools;
+    if (typeof body.tool_choice === 'string') chat.tool_choice = body.tool_choice;
+    else if (body.tool_choice?.type === 'function' && body.tool_choice.name) chat.tool_choice = { type: 'function', function: { name: body.tool_choice.name } };
+  }
+  // 本代理只区分「想 / 不想」：显式关闭的几种档位都不想，其余原样交给 decideThinking
+  const effort = body.reasoning?.effort;
+  if (effort != null) chat.reasoning_effort = effort === 'minimal' ? 'none' : String(effort);
+  if (body.max_output_tokens != null) chat.max_tokens = body.max_output_tokens;
+  if (body.temperature != null) chat.temperature = body.temperature;
+  if (body.top_p != null) chat.top_p = body.top_p;
+  const fmt = body.text?.format?.type;
+  if (fmt === 'json_object' || fmt === 'json_schema') chat.response_format = fmt === 'json_schema' ? { type: 'json_schema', json_schema: { name: body.text.format.name || 'response', schema: body.text.format.schema || {} } } : { type: 'json_object' };
+  return { chat, custom };
+}
+
+/** custom 工具的参数：模型按声明给的是 {"input":"…"}，没按声明就原样当输入文本。 */
+function respCustomInput(args) {
+  try {
+    const o = JSON.parse(args);
+    if (o && typeof o === 'object' && typeof o.input === 'string') return o.input;
+  } catch (e) {}
+  return args;
+}
+
+function respUsage(usage) {
+  if (!usage) return null;
+  const n = (v) => Math.max(0, Number(v) || 0);
+  return {
+    input_tokens: n(usage.prompt_tokens), input_tokens_details: { cached_tokens: 0 },
+    output_tokens: n(usage.completion_tokens), output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: n(usage.total_tokens) || n(usage.prompt_tokens) + n(usage.completion_tokens),
+  };
+}
+
+/** 一个 response 对象。created / in_progress / completed / failed 各阶段共用。 */
+function respObject(base, status, output, usage, failure) {
+  return {
+    id: base.id, object: 'response', created_at: base.created_at, status, model: base.model, output,
+    error: failure ? { code: failure.code, message: failure.message } : null,
+    incomplete_details: null, usage: respUsage(usage),
+    instructions: base.instructions || null, max_output_tokens: null, metadata: {},
+    parallel_tool_calls: false, temperature: null, top_p: null, tool_choice: 'auto', tools: [],
+    reasoning: { effort: base.effort || null, summary: null }, store: base.store,
+    text: { format: { type: 'text' } }, truncation: 'disabled',
+  };
+}
+
+/** 解析自己发回来的 chat SSE，逐块产出 JSON（[DONE] 产出 null）。 */
+async function* respChatChunks(up) {
+  const queue = [];
+  let done = false, failure = null, wake = null;
+  up.setEncoding('utf8');
+  const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+  up.on('data', (c) => { queue.push(c); notify(); });
+  up.on('end', () => { done = true; notify(); });
+  up.on('error', (e) => { failure = e; done = true; notify(); });
+  up.on('aborted', () => { failure = failure || new Error('upstream aborted'); done = true; notify(); });
+  const next = () => new Promise((resolve, reject) => {
+    const take = () => queue.length ? resolve(queue.shift()) : failure ? reject(failure) : done ? resolve(null) : (wake = take);
+    take();
+  });
+  let buf = '';
+  const emit = function* (block) {
+    for (const line of block.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') { yield null; return; }
+      try { yield JSON.parse(data); } catch { /* 非 JSON 帧忽略 */ }
+    }
+  };
+  for (;;) {
+    const c = await next();
+    if (c === null) { yield* emit(buf); return; }
+    buf += c;
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) { yield* emit(buf.slice(0, i)); buf = buf.slice(i + 2); }
+  }
+}
+
+/**
+ * chat 流 → Responses 事件流。产出 SSE 文本；生成器的返回值是最终的 response 对象。
+ * 项的顺序：思考（reasoning）→ 正文（message）→ 工具调用（function_call / custom_tool_call）。
+ * chat 流里先到的是哪一类就先开哪一项；一项开着时来了别的类型，按下面的规则处理，保证事件序列始终合法：
+ *   工具调用开着时来的正文 → 暂存，收尾时作为新的 message 项补发；
+ *   已经开始输出后才来的思考 → 不再开新项（会插到正文前面），只并进最终 response.output。
+ */
+async function* respTranslate(chunks, base, { custom }) {
+  let seq = 0;
+  const ev = function* (type, data) { yield `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...data })}\n\n`; };
+  const items = [];                      // 已完成的项：[{ item, index }]
+  let open = null;                       // 当前开着的项：{ kind, item, index, text }
+  const calls = new Map();               // chat 的 tool_calls.index → 已处理过的调用项
+  let usage = null, failure = null, heldText = '', lateReasoning = '';
+
+  const snapshot = (status) => respObject(base, status, items.map((i) => i.item), usage, failure);
+  function* closeOpen() {
+    if (!open) return;
+    const { kind, item, index, text } = open;
+    if (kind === 'reasoning') {
+      yield* ev('response.reasoning_summary_text.done', { item_id: item.id, output_index: index, summary_index: 0, text });
+      yield* ev('response.reasoning_summary_part.done', { item_id: item.id, output_index: index, summary_index: 0, part: { type: 'summary_text', text } });
+      Object.assign(item, { status: 'completed', summary: [{ type: 'summary_text', text }] });
+    } else if (kind === 'message') {
+      yield* ev('response.output_text.done', { item_id: item.id, output_index: index, content_index: 0, text });
+      yield* ev('response.content_part.done', { item_id: item.id, output_index: index, content_index: 0, part: { type: 'output_text', text, annotations: [] } });
+      Object.assign(item, { status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] });
+    } else {
+      if (item.type === 'custom_tool_call') yield* ev('response.custom_tool_call_input.done', { item_id: item.id, output_index: index, input: item.input });
+      else yield* ev('response.function_call_arguments.done', { item_id: item.id, output_index: index, arguments: item.arguments });
+      item.status = 'completed';
+    }
+    yield* ev('response.output_item.done', { output_index: index, item });
+    items.push({ item, index });
+    open = null;
+  }
+  function* openItem(kind, init) {
+    yield* closeOpen();
+    const item = { id: respId(kind === 'reasoning' ? 'rs_' : kind === 'message' ? 'msg_' : init.type === 'custom_tool_call' ? 'ctc_' : 'fc_'), status: 'in_progress', ...init };
+    const index = items.length;
+    yield* ev('response.output_item.added', { output_index: index, item });
+    if (kind === 'message') yield* ev('response.content_part.added', { item_id: item.id, output_index: index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+    if (kind === 'reasoning') yield* ev('response.reasoning_summary_part.added', { item_id: item.id, output_index: index, summary_index: 0, part: { type: 'summary_text', text: '' } });
+    open = { kind, item, index, text: '' };
+  }
+
+  yield* ev('response.created', { response: snapshot('in_progress') });
+  yield* ev('response.in_progress', { response: snapshot('in_progress') });
+
+  for await (const c of chunks) {
+    if (c === null) break;
+    if (c.model) base.model = c.model;                       // 以对话接口实际用的模型为准
+    if (c.error) { failure = { code: 'server_error', message: String(c.error.message || 'upstream error') }; continue; }
+    if (!Array.isArray(c.choices) || !c.choices.length) { if (c.usage) usage = c.usage; continue; }
+    const d = c.choices[0].delta || {};
+    if (d.reasoning_content) {
+      if (items.length || (open && open.kind !== 'reasoning')) { lateReasoning += d.reasoning_content; continue; }
+      if (!open) yield* openItem('reasoning', { type: 'reasoning', summary: [] });
+      open.text += d.reasoning_content;
+      yield* ev('response.reasoning_summary_text.delta', { item_id: open.item.id, output_index: open.index, summary_index: 0, delta: d.reasoning_content });
+    }
+    if (d.content) {
+      if (open?.kind === 'call') { heldText += d.content; continue; }
+      if (!open || open.kind !== 'message') yield* openItem('message', { type: 'message', role: 'assistant', content: [] });
+      open.text += d.content;
+      yield* ev('response.output_text.delta', { item_id: open.item.id, output_index: open.index, content_index: 0, delta: d.content, logprobs: [] });
+    }
+    for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) {
+      const idx = Number(tc.index) || 0;
+      const args = tc.function?.arguments || '';
+      let it = calls.get(idx);
+      if (!it) {
+        const isCustom = custom.has(tc.function?.name || '');
+        const callId = tc.id || respId('call_');
+        yield* openItem('call', isCustom
+          ? { type: 'custom_tool_call', call_id: callId, name: tc.function?.name || '', input: '' }
+          : { type: 'function_call', call_id: callId, name: tc.function?.name || '', arguments: '' });
+        it = { item: open.item, index: open.index, custom: isCustom };
+        calls.set(idx, it);
+      }
+      // custom 工具在上游是一个「只有 input 字符串参数」的函数：把 JSON 里的 input 还原成原始文本
+      const piece = it.custom ? respCustomInput(args) : args;
+      if (!piece) continue;
+      const field = it.custom ? 'input' : 'arguments';
+      it.item[field] += piece;
+      const where = { item_id: it.item.id, output_index: it.index };
+      yield* ev(it.custom ? 'response.custom_tool_call_input.delta' : 'response.function_call_arguments.delta', { ...where, delta: piece });
+      // 这一项早已收尾（流里先 A 后 B、又回头补 A）：补发一次完整的收尾帧，别让客户端拿着半截参数
+      if (!open || open.item !== it.item) yield* ev(it.custom ? 'response.custom_tool_call_input.done' : 'response.function_call_arguments.done', { ...where, [field]: it.item[field] });
+    }
+  }
+  if (heldText) {
+    yield* openItem('message', { type: 'message', role: 'assistant', content: [] });
+    open.text = heldText;
+    yield* ev('response.output_text.delta', { item_id: open.item.id, output_index: open.index, content_index: 0, delta: heldText, logprobs: [] });
+  }
+  yield* closeOpen();
+  if (lateReasoning) items.unshift({ item: { type: 'reasoning', id: respId('rs_'), status: 'completed', summary: [{ type: 'summary_text', text: lateReasoning }] }, index: 0 });
+  if (!items.length && !failure) {                       // 模型什么都没输出：给一个空 message，保持结构合法
+    yield* openItem('message', { type: 'message', role: 'assistant', content: [] });
+    yield* closeOpen();
+  }
+  const final = respObject(base, failure ? 'failed' : 'completed', items.map((i) => i.item), usage, failure);
+  if (failure) {
+    yield* ev('response.failed', { response: final });
+    yield* ev('error', { code: failure.code, message: failure.message, param: null });
+  } else {
+    yield* ev('response.completed', { response: final });
+  }
+  return final;
+}
+
+/** 经回环调用自己的 /v1/chat/completions。鉴权、闸门照常走，只是不重复计入并发。 */
+function respChatLoopback(chatBody, signal) {
+  return new Promise((resolve, reject) => {
+    const host = CFG.host === '0.0.0.0' || CFG.host === '::' ? (CFG.host === '::' ? '::1' : '127.0.0.1') : CFG.host;
+    const payload = JSON.stringify(chatBody);
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), 'x-mcloud-internal': 'responses:' + RESP_INTERNAL };
+    if (CFG.apiKey) headers.authorization = 'Bearer ' + CFG.apiKey;      // AUTH_LOOPBACK_EXEMPT=0 时回环也要带
+    const r = http.request({ host, port: CFG.port, path: '/v1/chat/completions', method: 'POST', headers, signal }, resolve);
+    r.on('error', reject);
+    r.end(payload);
+  });
+}
+
+function respReadJson(up) {
+  return new Promise((resolve) => {
+    let raw = '';
+    up.setEncoding('utf8');
+    up.on('data', (c) => { raw += c; });
+    up.on('end', () => { try { resolve(JSON.parse(raw)); } catch { resolve(null); } });
+    up.on('error', () => resolve(null));
+  });
+}
+
+function respRemember(response, messages) {
+  if (!response || response.status !== 'completed' || response.store === false) return;
+  const now = Date.now();
+  for (const [k, v] of RESP_STORE) if (now - v.t > RESP_STORE_TTL_MS) RESP_STORE.delete(k);
+  RESP_STORE.set(response.id, { t: now, response, messages: [...messages, ...respInputToMessages(response.output)] });
+  while (RESP_STORE.size > RESP_STORE_MAX) RESP_STORE.delete(RESP_STORE.keys().next().value);
+}
+
+async function handleResponses(req, res, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || body.input == null)
+    return bad(res, 400, 'input is required（字符串，或消息/工具调用项组成的数组）', 'invalid_request_error');
+  let prior = [];
+  if (body.previous_response_id) {
+    const prev = RESP_STORE.get(String(body.previous_response_id));
+    if (!prev) return bad(res, 404, `previous_response_id 不存在：${body.previous_response_id}。本代理不持久化会话（进程内保留 2 小时），请在 input 里带上完整历史`, 'invalid_request_error');
+    prior = prev.messages;
+  }
+  const { chat, custom } = respRequestToChat(body, prior);
+  if (!chat.messages.some((m) => m.role !== 'system')) return bad(res, 400, 'input is required', 'invalid_request_error');
+
+  // 客户端断开就把里面的对话请求一并掐掉
+  const abort = new AbortController();
+  res.on('close', () => { try { if (!res.writableEnded) abort.abort(); } catch (e) {} });
+
+  let up;
+  try { up = await respChatLoopback(chat, abort.signal); }
+  catch (e) {
+    if (abort.signal.aborted) return;
+    console.error('[responses] 回环调用失败:', e.message);
+    return bad(res, 500, 'responses 翻译层无法调用本机的对话接口: ' + e.message, 'internal_error');
+  }
+  if (up.statusCode !== 200) {
+    // 对话接口的 HTTP 错误（400 模型不可用 / 401 / 429 …）原样透传：Responses 的错误体形状与 chat 相同
+    const err = (await respReadJson(up)) || { error: { message: 'upstream error', type: 'upstream_error', code: up.statusCode } };
+    console.warn(`[responses] 对话接口返回 HTTP ${up.statusCode}: ${err.error?.message || ''}`);
+    return json(res, up.statusCode, err);
+  }
+
+  const base = { id: respId('resp_'), created_at: Math.floor(Date.now() / 1000), model: String(body.model || CFG.model), store: body.store !== false, instructions: body.instructions || '', effort: chat.reasoning_effort || null };
+  const translate = respTranslate(respChatChunks(up), base, { custom });
+  const t0 = Date.now();
+  if (body.stream === true) {
+    res.writeHead(200, { ...cors(), 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+    let final = null;
+    try {
+      for (;;) {
+        const { value, done } = await translate.next();
+        if (done) { final = value; break; }
+        if (!res.write(value)) await new Promise((r) => { res.once('drain', r); abort.signal.addEventListener('abort', r, { once: true }); });
+        if (abort.signal.aborted) break;
+      }
+    } catch (e) {
+      if (abort.signal.aborted) console.warn(`[responses] 客户端在响应完成前断开 t+${Date.now() - t0}ms`);
+      else {
+        console.error('[responses] 流翻译出错:', e && e.message);
+        const msg = String((e && e.message) || e);
+        res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', code: 'server_error', message: msg, param: null })}\n\n`);
+      }
+    }
+    res.end();
+    respRemember(final, chat.messages);            // 客户端中途断开时 final 为空，内部会跳过
+    console.log(`[responses] end id=${base.id} status=${final ? final.status : 'aborted'} items=${final ? final.output.length : '?'} total=${Date.now() - t0}ms aborted=${abort.signal.aborted ? 'yes' : 'no'}`);
+    return;
+  }
+  let final = null;
+  try { for (;;) { const { value, done } = await translate.next(); if (done) { final = value; break; } } }
+  catch (e) {
+    if (abort.signal.aborted) { console.log(`[responses] end id=${base.id} status=aborted total=${Date.now() - t0}ms aborted=yes`); return; }
+    throw e;
+  }
+  respRemember(final, chat.messages);
+  console.log(`[responses] end id=${base.id} status=${final.status} items=${final.output.length} total=${Date.now() - t0}ms`);
+  return json(res, 200, final);
+}
+
+// ---------- Anthropic Messages API（/v1/messages）----------
+// Claude Code 只说 Anthropic Messages 协议，没有任何接 OpenAI 接口的配置项。做法与 Responses 相同：
+// 请求折成 chat/completions 请求经回环发给自己，chat 流翻回 Messages 的事件流
+//（message_start → content_block_* → message_delta → message_stop）。
+// 上游没有的能力不实现：prompt 缓存计数、服务端工具、带签名的思考块（回传的历史里遇到就忽略）、文件。
+const anthId = (prefix) => prefix + crypto.randomBytes(12).toString('hex');
+
+function anthError(type, message) { return { type: 'error', error: { type, message } }; }
+function anthErrorType(status) {
+  return { 400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error', 413: 'request_too_large', 429: 'rate_limit_error' }[status] || 'api_error';
+}
+/** 代理自己的错误体 → Messages 的错误体 */
+function anthFromProxyError(status, err, fallback) {
+  return anthError(anthErrorType(status), String((err && err.error && err.error.message) || fallback));
+}
+
+/** tool_use.input → chat 的 arguments（必须是 JSON 文本；不是对象就包一层） */
+function anthArgs(input) {
+  if (typeof input === 'string') {
+    try { JSON.parse(input); return input; } catch (e) { return JSON.stringify({ input }); }
+  }
+  return input == null ? '{}' : JSON.stringify(input);
+}
+
+/** Messages 的内容块 → chat 的 content（全是文本就压成字符串） */
+function anthPartsToChat(blocks) {
+  const out = [];
+  for (const b of Array.isArray(blocks) ? blocks : []) {
+    if (typeof b === 'string') { out.push({ type: 'text', text: b }); continue; }
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text') out.push({ type: 'text', text: String(b.text ?? '') });
+    else if (b.type === 'image' && b.source) {
+      const url = b.source.type === 'url' ? b.source.url : b.source.data ? `data:${b.source.media_type || 'image/png'};base64,${b.source.data}` : '';
+      if (url) out.push({ type: 'image_url', image_url: { url } });
+    }
+    // thinking / redacted_thinking / document 等：上游用不上，忽略
+  }
+  return out.every((x) => x.type === 'text') ? out.map((x) => x.text).join('') : out;
+}
+
+/** tool_result.content（字符串或内容块数组）→ 文本 */
+function anthResultText(content) {
+  if (typeof content === 'string') return content;
+  return (Array.isArray(content) ? content : []).map((b) => typeof b === 'string' ? b
+    : b?.type === 'text' ? String(b.text ?? '') : b?.type === 'image' ? '[工具返回了图片，上游读不了]' : '')
+    .filter(Boolean).join('\n');
+}
+
+/** Messages 请求 → chat/completions 请求 */
+function anthRequestToChat(body) {
+  const messages = [];
+  if (body.system != null) messages.push({ role: 'system', content: typeof body.system === 'string' ? body.system : anthPartsToChat(body.system) });
+  for (const m of Array.isArray(body.messages) ? body.messages : []) {
+    if (!m || typeof m !== 'object') continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    if (!Array.isArray(m.content)) { messages.push({ role, content: typeof m.content === 'string' ? m.content : '' }); continue; }
+    const isUse = (b) => b && typeof b === 'object' && b.type === 'tool_use';
+    const isResult = (b) => b && typeof b === 'object' && b.type === 'tool_result';
+    const text = anthPartsToChat(m.content.filter((b) => !isUse(b) && !isResult(b)));
+    const uses = m.content.filter(isUse);
+    if (role === 'assistant') {
+      // 正文与 tool_use 同属一条 assistant 消息
+      messages.push(uses.length
+        ? { role: 'assistant', content: text === '' ? null : text, tool_calls: uses.map((u) => ({ id: u.id || anthId('call_'), type: 'function', function: { name: String(u.name || ''), arguments: anthArgs(u.input) } })) }
+        : { role: 'assistant', content: text });
+    } else {
+      // 用户回合：工具结果在前（紧跟上一条的 tool_calls），正文在后
+      for (const r of m.content.filter(isResult)) {
+        const t = anthResultText(r.content);
+        messages.push({ role: 'tool', tool_call_id: r.tool_use_id, content: (r.is_error ? '[执行出错] ' : '') + (t || '（空）') });
+      }
+      if (text !== '') messages.push({ role: 'user', content: text });
+    }
+  }
+  const chat = { model: body.model, messages, stream: true };
+  const tools = [];
+  for (const t of Array.isArray(body.tools) ? body.tools : []) {
+    if (!t || typeof t !== 'object' || !t.name) continue;
+    if (t.type && t.type !== 'custom') continue;       // web_search、computer 等服务端工具上游没有
+    tools.push({ type: 'function', function: { name: t.name, description: t.description || '',
+      parameters: t.input_schema || { type: 'object', properties: { input: { type: 'string', description: '工具的原始文本输入' } }, required: ['input'] } } });
+  }
+  if (tools.length) {
+    chat.tools = tools;
+    const tc = body.tool_choice || {};
+    if (tc.type === 'any') chat.tool_choice = 'required';
+    else if (tc.type === 'tool' && tc.name) chat.tool_choice = { type: 'function', function: { name: tc.name } };
+    else if (tc.type === 'auto' || tc.type === 'none') chat.tool_choice = tc.type;
+  }
+  if (body.max_tokens != null) chat.max_tokens = body.max_tokens;
+  if (body.temperature != null) chat.temperature = body.temperature;
+  if (body.top_p != null) chat.top_p = body.top_p;
+  // 思考：开了 thinking（或给了 effort 档位）就让代理思考，预算大的算高强度；没提则沿用代理的默认
+  const effort = typeof body.effort === 'string' ? body.effort : body.thinking?.type === 'enabled' ? (Number(body.thinking.budget_tokens) >= 16000 ? 'high' : 'medium') : null;
+  if (effort) chat.reasoning_effort = ['minimal', 'none', 'off'].includes(effort) ? 'none' : effort;
+  return { chat };
+}
+
+/** 把模型给的参数文本变成 tool_use.input 对象 */
+function anthToolInput(args) {
+  try {
+    const o = JSON.parse(args);
+    if (o && typeof o === 'object' && !Array.isArray(o)) return o;
+  } catch (e) {}
+  return args ? { input: args } : {};
+}
+
+/**
+ * chat 流 → Messages 事件流。产出 SSE 文本；生成器的返回值是最终的 message 对象（失败时带 error 字段）。
+ * 块的顺序与乱序处理规则同 respTranslate：思考 → 正文 → 工具调用；工具调用开着时来的正文暂存到最后补发；
+ * 已经开始输出后才来的思考只并进最终结果，不单独开块。
+ */
+async function* anthTranslate(chunks, base) {
+  const blocks = [];                     // 已完成的块：[{ block, index }]
+  let open = null;                       // 当前开着的块：{ kind, block, index, text }
+  const calls = new Map();               // chat 的 tool_calls.index → 块序号
+  let usage = null, failure = null, heldText = '', lateReasoning = '', finish = '';
+  const ev = function* (type, data) { yield `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`; };
+  const usageOut = () => {
+    const n = (v) => Math.max(0, Number(v) || 0);
+    const outText = blocks.filter((b) => b.block.type === 'text').map((b) => b.block.text).join('');
+    return { input_tokens: usage ? n(usage.prompt_tokens) : base.inputTokens, output_tokens: usage ? n(usage.completion_tokens) : estimateTokens(outText),
+      cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+  };
+  const message = (over = {}) => ({ id: base.id, type: 'message', role: 'assistant', model: base.model, content: blocks.map((b) => b.block),
+    stop_reason: null, stop_sequence: null, usage: usageOut(), ...over });
+
+  function* closeOpen() {
+    if (!open) return;
+    if (open.kind === 'tool') open.block.input = anthToolInput(open.text);
+    else open.block[open.kind === 'thinking' ? 'thinking' : 'text'] = open.text;
+    yield* ev('content_block_stop', { index: open.index });
+    blocks.push({ block: open.block, index: open.index });
+    open = null;
+  }
+  function* openBlock(kind, init) {
+    yield* closeOpen();
+    const index = blocks.length;
+    const block = { type: kind === 'thinking' ? 'thinking' : kind === 'text' ? 'text' : 'tool_use', ...init };
+    yield* ev('content_block_start', { index, content_block: { ...block } });
+    open = { kind, block, index, text: '' };
+  }
+
+  yield* ev('message_start', { message: message() });
+
+  for await (const c of chunks) {
+    if (c === null) break;
+    if (c.model) base.model = c.model;
+    if (c.error) { failure = String(c.error.message || 'upstream error'); continue; }
+    if (!Array.isArray(c.choices) || !c.choices.length) { if (c.usage) usage = c.usage; continue; }
+    const d = c.choices[0].delta || {};
+    if (d.reasoning_content) {
+      if (blocks.length || (open && open.kind !== 'thinking')) { lateReasoning += d.reasoning_content; continue; }
+      if (!open) yield* openBlock('thinking', { thinking: '', signature: '' });
+      open.text += d.reasoning_content;
+      yield* ev('content_block_delta', { index: open.index, delta: { type: 'thinking_delta', thinking: d.reasoning_content } });
+    }
+    if (d.content) {
+      if (open?.kind === 'tool') { heldText += d.content; continue; }
+      if (!open || open.kind !== 'text') yield* openBlock('text', { text: '' });
+      open.text += d.content;
+      yield* ev('content_block_delta', { index: open.index, delta: { type: 'text_delta', text: d.content } });
+    }
+    for (const tc of Array.isArray(d.tool_calls) ? d.tool_calls : []) {
+      const idx = Number(tc.index) || 0;
+      let it = calls.get(idx);
+      if (!it) {
+        yield* openBlock('tool', { id: tc.id || anthId('toolu_'), name: tc.function?.name || '', input: {} });
+        it = { index: open.index, name: tc.function?.name || '', args: '' };
+        calls.set(idx, it);
+      }
+      const raw = tc.function?.arguments || '';
+      if (!raw) continue;                             // 只带 id 和名字的那一帧，参数还没来
+      const piece = anthArgs(raw);
+      it.args += piece;
+      if (open && open.kind === 'tool' && open.index === it.index) open.text = it.args;
+      yield* ev('content_block_delta', { index: it.index, delta: { type: 'input_json_delta', partial_json: piece } });
+    }
+    if (c.choices[0].finish_reason) finish = c.choices[0].finish_reason;
+  }
+  if (heldText) {
+    yield* openBlock('text', { text: '' });
+    open.text = heldText;
+    yield* ev('content_block_delta', { index: open.index, delta: { type: 'text_delta', text: heldText } });
+  }
+  yield* closeOpen();
+  if (lateReasoning) blocks.unshift({ block: { type: 'thinking', thinking: lateReasoning, signature: '' }, index: 0 });
+
+  if (failure) {
+    yield* ev('error', { error: { type: 'api_error', message: failure } });
+    return { ...message({ stop_reason: 'end_turn' }), error: { type: 'api_error', message: failure } };
+  }
+  const stopReason = calls.size ? 'tool_use' : finish === 'length' ? 'max_tokens' : 'end_turn';
+  yield* ev('message_delta', { delta: { stop_reason: stopReason, stop_sequence: null }, usage: usageOut() });
+  yield* ev('message_stop', {});
+  return message({ stop_reason: stopReason });
+}
+
+async function handleMessages(req, res, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages) || !body.messages.length)
+    return json(res, 400, anthError('invalid_request_error', 'messages: at least one message is required'));
+  const { chat } = anthRequestToChat(body);
+  if (!chat.messages.some((m) => m.role !== 'system')) return json(res, 400, anthError('invalid_request_error', 'messages: at least one message is required'));
+
+  const abort = new AbortController();
+  res.on('close', () => { try { if (!res.writableEnded) abort.abort(); } catch (e) {} });
+
+  let up;
+  try { up = await respChatLoopback(chat, abort.signal); }
+  catch (e) {
+    if (abort.signal.aborted) return;
+    console.error('[messages] 回环调用失败:', e.message);
+    return json(res, 500, anthError('api_error', 'messages 翻译层无法调用本机的对话接口: ' + e.message));
+  }
+  if (up.statusCode !== 200) {
+    const err = (await respReadJson(up)) || {};
+    console.warn(`[messages] 对话接口返回 HTTP ${up.statusCode}: ${err.error?.message || ''}`);
+    return json(res, up.statusCode, anthFromProxyError(up.statusCode, err, 'upstream error'));
+  }
+
+  const base = { id: anthId('msg_'), model: String(body.model || CFG.model), inputTokens: estimateTokens(JSON.stringify(chat.messages) + JSON.stringify(chat.tools || '')) };
+  const translate = anthTranslate(respChatChunks(up), base);
+  const t0 = Date.now();
+  const done = (final) => console.log(`[messages] end id=${base.id} status=${final ? (final.error ? 'failed' : final.stop_reason) : 'aborted'} blocks=${final ? final.content.length : '?'} total=${Date.now() - t0}ms aborted=${abort.signal.aborted ? 'yes' : 'no'}`);
+  if (body.stream === true) {
+    res.writeHead(200, { ...cors(), 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+    let final = null;
+    try {
+      for (;;) {
+        const { value, done: fin } = await translate.next();
+        if (fin) { final = value; break; }
+        if (!res.write(value)) await new Promise((r) => { res.once('drain', r); abort.signal.addEventListener('abort', r, { once: true }); });
+        if (abort.signal.aborted) break;
+      }
+    } catch (e) {
+      if (abort.signal.aborted) console.warn(`[messages] 客户端在响应完成前断开 t+${Date.now() - t0}ms`);
+      else {
+        console.error('[messages] 流翻译出错:', e && e.message);
+        res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: String((e && e.message) || e) } })}\n\n`);
+      }
+    }
+    res.end();
+    return done(final);
+  }
+  let final = null;
+  try { for (;;) { const { value, done: fin } = await translate.next(); if (fin) { final = value; break; } } }
+  catch (e) {
+    if (abort.signal.aborted) { console.log(`[messages] end id=${base.id} status=aborted total=${Date.now() - t0}ms aborted=yes`); return; }
+    throw e;
+  }
+  done(final);
+  return json(res, final.error ? 500 : 200, final.error ? anthError('api_error', final.error.message) : final);
+}
+
 // ---------- HTTP 服务 ----------
 const server = http.createServer(async (req, res) => {
   const REQ_T0 = Date.now();              // 请求级计时起点（[abort]/[stream] 日志要用，必须最先声明）
@@ -4010,7 +4662,10 @@ const server = http.createServer(async (req, res) => {
     // 【访问日志】只记一行：方法、路径、UA 前 60 字、是否带 Authorization、来源地址。
     // 目的：客户端「拉不到模型列表」这类问题，第一件事是确认请求到底有没有进来、打的是哪个路径
     //（实测 ChatBox 与 DSH/Kelivo 的差异就出在这里）。/health 轮询太吵，跳过。
-    if (p !== '/health' && p !== '/') {
+    // /v1/responses 翻译层发给自己的回环请求不重复计入（外层请求已经占过闸门）。
+    // 标记里带进程级随机值，外部客户端伪造这个头也跳不过闸门。
+    const internal = req.headers['x-mcloud-internal'] === 'responses:' + RESP_INTERNAL;
+    if (p !== '/health' && p !== '/' && !internal) {
       const okSlot = await acquireSlot();
       if (!okSlot) return bad(res, 429, 'too many concurrent requests（队列已满，稍后重试）', 'rate_limit_error');
       let slotReleased = false;
@@ -4031,6 +4686,8 @@ const server = http.createServer(async (req, res) => {
         authScope: CFG.apiKey ? (AUTH_ALL ? 'all' : 'openai-only') : 'off',
         authLoopbackExempt: AUTH_LOOPBACK_EXEMPT,
         tokenExpiresAt: parseAuthorization(CFG.authorization)?.expiresAt || null,
+        responsesApi: true,               // /v1/responses 可用（由 chat completions 翻译而来）
+        anthropicMessagesApi: true,       // /v1/messages 可用（Claude Code 用，同样由 chat completions 翻译而来）
         userIdConfigured: !!CFG.userId,
         baseUrl: CFG.baseUrl,
         model: CFG.model,
@@ -4076,8 +4733,13 @@ document.getElementById('s').onclick=async()=>{
     if (p === '/setup' && req.method === 'POST') {
       const ip = String(req.socket.remoteAddress || '');
       const loopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-      if (!loopback && String(req.headers['x-admin-token'] || '').trim() !== CFG.adminToken)
-        return bad(res, 403, '只允许本机访问，或提供 x-admin-token', 'forbidden');
+      // 【2026-12-03 安全修正】没配 ADMIN_TOKEN 时必须直接拒：原判断是「请求头 === 配置值」，
+      // 两边都是空串时相等，等于对局域网不设防（Docker 端口映射后来源是网关，不算回环）。
+      if (!loopback) {
+        const token = String(req.headers['x-admin-token'] || '').trim();
+        if (!CFG.adminToken.trim()) return bad(res, 403, '只允许本机访问；跨机推送需要先给代理配置 ADMIN_TOKEN，再在请求头里带上 x-admin-token', 'forbidden');
+        if (token !== CFG.adminToken) return bad(res, 403, '只允许本机访问，或提供正确的 x-admin-token', 'forbidden');
+      }
       const b = await readBody(req);
       const raw = String(b.text || b.authorization || '');
       let hit = /Basic\s+[A-Za-z0-9+/=]+/i.exec(raw);
@@ -5143,6 +5805,34 @@ document.getElementById('s').onclick=async()=>{
       return res.end();
     }
 
+    // Anthropic Messages API：/v1/messages（Claude Code 用）与配套的 count_tokens
+    if (p === '/v1/messages/count_tokens' || p === '/messages/count_tokens') {
+      if (req.method !== 'POST') return bad(res, 405, 'method not allowed，只支持 POST', 'invalid_request_error');
+      const cb = await readBody(req);
+      const { chat } = anthRequestToChat(cb && typeof cb === 'object' ? cb : {});
+      return json(res, 200, { input_tokens: estimateTokens(JSON.stringify(chat.messages) + JSON.stringify(chat.tools || '')) });
+    }
+    if (p === '/v1/messages' || p === '/messages') {
+      if (req.method !== 'POST') return bad(res, 405, 'method not allowed，只支持 POST', 'invalid_request_error');
+      return await handleMessages(req, res, await readBody(req));
+    }
+    // OpenAI Responses API：/v1/responses（也认不带 /v1 的 /responses，与其他接口一致）
+    if (p === '/v1/responses' || p === '/responses') {
+      if (req.method !== 'POST') return bad(res, 405, 'method not allowed，只支持 POST', 'invalid_request_error');
+      return await handleResponses(req, res, await readBody(req));
+    }
+    const respItem = /^\/(?:v1\/)?responses\/([A-Za-z0-9_-]+)$/.exec(p);
+    if (respItem) {
+      const id = respItem[1];
+      if (req.method === 'DELETE') {
+        if (!RESP_STORE.delete(id)) return json(res, 404, { error: { message: `Response '${id}' not found`, type: 'invalid_request_error', code: null } });
+        return json(res, 200, { id, object: 'response', deleted: true });
+      }
+      const hit = RESP_STORE.get(id);
+      if (req.method !== 'GET' || !hit) return json(res, 404, { error: { message: `Response '${id}' not found`, type: 'invalid_request_error', code: null } });
+      return json(res, 200, hit.response);
+    }
+
     return bad(res, 404, `not found: ${p}`);
   } catch (e) {
     console.error('[error]', e);
@@ -5204,7 +5894,7 @@ function needsApiKey(p, method) {
   if (p === '/health' || p === '/setup' || p === '/admin/token') return false;
   if (p === '/') return method === 'POST';          // POST / 是对话别名；GET / 是健康页
   if (p === '/v1' || p === '/models' || p === '/files' || p === '/raw') return true;
-  return p.startsWith('/v1/') || p === '/chat/completions';
+  return p.startsWith('/v1/') || p === '/chat/completions' || p === '/responses' || p === '/messages' || p === '/messages/count_tokens';
 }
 
 /** 请求是否来自本机回环地址。 */
@@ -5214,11 +5904,11 @@ function isLoopback(req) {
 }
 
 function isAuth(req) {
-  const h = (req.headers.authorization || '').trim();
-  const m = /^(?:Bearer|Basic)\s+(.+)$/i.exec(h);
-  if (!m) return false;
-  const v = m[1].trim();
-  return v === CFG.apiKey || Buffer.from(v, 'base64').toString() === CFG.apiKey;
+  const matches = (v) => { v = String(v || '').trim(); return !!v && (v === CFG.apiKey || Buffer.from(v, 'base64').toString() === CFG.apiKey); };
+  // x-api-key：Anthropic SDK / Claude Code 用 ANTHROPIC_API_KEY 时发的是这个头
+  if (matches(req.headers['x-api-key'])) return true;
+  const m = /^(?:Bearer|Basic)\s+(.+)$/i.exec(String(req.headers.authorization || '').trim());
+  return !!m && matches(m[1]);
 }
 
 // 启动即同步一次模型清单；失败不影响服务，后续请求会再试。

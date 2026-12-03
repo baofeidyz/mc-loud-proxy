@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TokenCatcher</title>
+<link rel="stylesheet" href="panel.css">
+<body>
+<header>
+  <h1>TokenCatcher <span id="ver"></span></h1>
+  <nav>
+    <button id="btnOptions" class="link" hidden>在标签页中打开</button>
+    <button id="btnReload" class="link">重新检测</button>
+  </nav>
+</header>
+
+<section>
+  <h2>状态总览</h2>
+  <p class="sub">令牌从云盘页面到代理要经过下面五步，哪一步亮红就先看哪一步。</p>
+  <div id="fatal" class="msg bad" hidden></div>
+  <ol id="stages"></ol>
+  <div class="actions">
+    <button id="btnTest">测试连接</button>
+    <button id="btnRepush">重推上次令牌</button>
+    <button id="btnCopy">复制诊断信息</button>
+  </div>
+  <div id="actionMsg" class="msg" hidden></div>
+  <p class="note">「测试连接」会用一条空内容探测代理的 /setup 来验证 adminToken，不会改动代理里的令牌。</p>
+</section>
+
+<section>
+  <h2 id="cfgTitle">配置</h2>
+  <p class="sub">代理跑在同一台机器上（含 Docker 端口映射）时地址保持默认即可；跑在 Docker 里或别的机器上时要填 adminToken。</p>
+  <label for="addr">推送地址</label>
+  <input id="addr" placeholder="http://127.0.0.1:8787" spellcheck="false" autocomplete="off">
+  <div id="addrMsg" class="msg"></div>
+  <label for="adminToken">adminToken <span class="dim">（代理的 ADMIN_TOKEN，本机直跑代理时可留空）</span></label>
+  <input id="adminToken" type="password" placeholder="留空 = 不带头" spellcheck="false" autocomplete="off">
+  <div class="row">
+    <button id="btnSave">保存</button>
+    <button id="btnShow" class="link">显示</button>
+    <span id="saveMsg" class="msg"></span>
+  </div>
+</section>
+
+<details id="secHelp">
+  <summary>排查指引</summary>
+  <ul class="help">
+    <li><b>角标一直没出现，或「云盘页面」提示钩子没有响应</b><br>扩展安装、更新，或在 chrome://extensions 里点过「重新加载」之后，之前打开的云盘页面里跑的还是旧脚本。把云盘标签页刷新一次（F5）。</li>
+    <li><b>钩子正常、也有流量，但一直是「尚未截获令牌」</b><br>令牌只在登录那一刻出现。云盘如果已经是登录状态，先退出再重新登录一次（手机号 + 验证码）。</li>
+    <li><b>截到了，但代理提示没找到合法的 Basic 令牌</b><br>多半是登录时没读到手机号。在登录页输入手机号之后再点登录；还不行就打开代理的 /setup 页手动粘贴。</li>
+    <li><b>连不上代理</b><br>代理没启动、端口不对，或换了地址却没授权。按状态里给出的 curl 命令在终端里验证。</li>
+    <li><b>HTTP 403</b><br>需要 adminToken：代理跑在 Docker 里（哪怕端口只映射到 127.0.0.1）或其他机器上时必填，值是启动代理时设的 ADMIN_TOKEN。改完点「重推上次令牌」，不用重新登录。</li>
+    <li><b>HTTP 404 / 401</b><br>推送地址只填到端口（如 http://127.0.0.1:8787），不要带 /setup、/v1 之类的路径。</li>
+    <li><b>令牌几周后过期</b><br>正常现象。重新在云盘网页版登录一次即可，代理不用重启。注意网页版登录会顶掉手机 App 侧的旧会话。</li>
+    <li><b>推送失败后修好了配置，却没再自动推</b><br>同一个令牌在页面存活期间只自动推一次。点「重推上次令牌」，或刷新云盘页面。</li>
+  </ul>
+  <p class="note">日志与诊断信息里只有脱敏后的账号和令牌长度，不含完整令牌。令牌经明文 HTTP 推给代理，跨机使用请在可信网络里进行。</p>
+</details>
+
+<details id="secLog">
+  <summary>日志 <span id="logCount" class="dim"></span></summary>
+  <ol id="log" class="log"></ol>
+  <div class="row">
+    <button id="btnClear" class="danger">清空日志与状态</button>
+    <span class="dim">只保留最近 200 条</span>
+  </div>
+</details>
+
+<script src="panel.js"></script>
+</body>

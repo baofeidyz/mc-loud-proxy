@@ -1,24 +1,31 @@
 {
   "manifest_version": 3,
   "name": "TokenCatcher",
-  "version": "1.0",
-  "description": "截获云盘（灵犀）登录令牌并推送到本机 mc-loud-proxy 的 /setup",
+  "version": "1.1.0",
+  "description": "截获云盘（灵犀）登录令牌并推送到本机 mc-loud-proxy 的 /setup，点图标可查看状态与排查原因",
+  "minimum_chrome_version": "111",
   "permissions": ["storage"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "https://yun.139.com/*"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
   "content_scripts": [
     {
       "matches": ["https://yun.139.com/*"],
       "js": ["inject.js"],
       "run_at": "document_start",
-      "world": "MAIN"
+      "world": "MAIN",
+      "all_frames": true
     },
     {
       "matches": ["https://yun.139.com/*"],
       "js": ["content.js"],
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "all_frames": true
     }
   ],
   "background": { "service_worker": "background.js" },
-  "options_page": "options.html",
-  "action": { "default_title": "TokenCatcher — 点开选项配置推送地址" }
+  "action": {
+    "default_title": "TokenCatcher — 点击查看状态与排查",
+    "default_popup": "panel.html?popup=1"
+  },
+  "options_ui": { "page": "panel.html", "open_in_tab": true }
 }

@@ -47,6 +47,46 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 不传 `model` 时使用默认模型 `DeepSeek-V4.1-Flash`。
 
+## Responses API
+
+`/v1/responses` 也可用（`/health` 里 `responsesApi: true`）。它由 `chat/completions` 翻译而来：请求先折成对话请求在内部走一遍——模型切换、工具解析、上下文预算全部复用——再把结果翻回 Responses 的事件流。所以模型列表、`PROXY_KEY`、端口都不变，Docker / Termux / Windows 行为一致，没有额外依赖。
+
+```bash
+curl -sN http://127.0.0.1:8787/v1/responses \
+  -H 'content-type: application/json' \
+  -d '{"model":"DeepSeek-V4.1-Flash","input":"你好","stream":true}'
+```
+
+### 接入 Codex CLI
+
+`~/.codex/config.toml`：
+
+```toml
+model = "DeepSeek-V4.1-Flash"        # /v1/models 里的任意 id
+model_provider = "mcloud"
+model_reasoning_effort = "medium"    # 可选：low / medium / high 开启思考；不设则不思考
+
+[model_providers.mcloud]
+name = "mc-loud-proxy"
+base_url = "http://127.0.0.1:8787/v1"
+wire_api = "responses"
+# 代理设了 PROXY_KEY 时再加一行 env_key = "MCLOUD_KEY"，并导出同名环境变量作为密钥
+```
+
+`model_reasoning_effort` 必须写在任何 `[table]` 之前，否则会落进下面的表里不生效。Codex 启动时提示 `Model metadata … not found` 是因为它不认识上游的模型 id，不影响使用。
+
+| 支持的范围 | 说明 |
+|---|---|
+| 流式 / 非流式 | `stream: true` 返回标准事件流（`response.created` … `response.completed`）；上游出错时是 `response.failed` + `error`，不冒充正文 |
+| 输入项 | 消息（文本 / 图片 / 文本附件）、`function_call`、`function_call_output`、`custom_tool_call`；`reasoning` 项忽略 |
+| 工具 | `function`；`custom`（折成只有一个 `input` 字符串参数的函数）；`namespace`（平铺成里面的工具）。`web_search` 等内置工具上游没有，丢弃 |
+| 思考 | `reasoning.effort` → 代理的 `reasoning_effort`（`minimal` 视为关闭）；思考内容以 `reasoning` 项的 summary 流式输出 |
+| 会话 | `previous_response_id`、`GET` / `DELETE /v1/responses/{id}`：进程内保留 2 小时、最多 100 条，不落盘，重启即清；`store: false` 不保留 |
+
+不支持（上游没有这些能力）：加密推理内容（`reasoning.encrypted_content`）、联网搜索 / 代码解释器等内置工具、服务端压缩上下文。需要这些的客户端得每次自带全量历史——Codex 默认就是这样（`store: false`）。
+
+> Codex 每次请求会带上三万多字符的系统指令与工具声明（0.173 实测），占用的是上游的上下文预算；长会话时代理按既有策略裁剪，表现与其他 chat 客户端一致。
+
 ---
 
 ## 取令牌
@@ -59,8 +99,12 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 1. Chrome 打开 `chrome://extensions`，右上角开「开发者模式」
 2. 「加载已解压的扩展程序」→ 选 `tools/token-catcher/chrome/` 目录
-3. 扩展「选项」里确认推送地址（默认 `http://127.0.0.1:8787`）并填 `adminToken`
-4. 在扩展的窗口里打开云盘网页版登录一次，扩展图标出现 ✓ 即完成
+3. 点扩展图标：确认推送地址（默认 `http://127.0.0.1:8787`）；代理跑在 Docker 里时填 `adminToken`
+4. 打开云盘网页版登录一次，扩展图标出现 ✓ 即完成
+
+没成功就再点一次扩展图标：面板会把「钩子注入 → 页面流量 → 截获令牌 → 推送 → 代理状态」五步逐一标出来，
+并给出失败原因和处理建议（缺 adminToken、地址写错、页面需要刷新、没识别到手机号等）；
+修好配置后点「重推上次令牌」，不用重新登录。详见 `tools/token-catcher/README.md`。
 
 **APK 版**（手机 Termux 场景）：
 
@@ -140,7 +184,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 | 能力 | 说明 |
 |---|---|
-| **OpenAI 兼容** | `/v1/chat/completions`、`/v1/models`，支持 SSE 流式 |
+| **OpenAI 兼容** | `/v1/chat/completions`、`/v1/responses`（Responses API，见上）、`/v1/models`，支持 SSE 流式 |
 | **工具透传** | 客户端传 `tools`，模型输出以标准 `tool_calls` 返回，由客户端执行，结果用 `role:"tool"` 回传后模型继续 |
 | **多调用** | 一次响应可返回多个 `tool_calls`，各带稳定 `id` |
 | **参数校验** | 按客户端声明的 JSON Schema 校验；缺必填字段要求模型重出，不替它猜 |
