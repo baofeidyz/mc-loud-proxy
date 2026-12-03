@@ -185,16 +185,33 @@ function render() {
 // ---------- 操作 ----------
 $('btnReload').onclick = () => safe('重新检测', refresh);
 $('btnOptions').onclick = () => safe('打开选项页', () => send({ type: 'options' }));
+// 按钮的结果就地显示在按钮下方：状态总览在上方（选项页里可能已滚出视野），不能只更新那里
+function showAction(cls, text) {
+  $('actionMsg').hidden = false;
+  $('actionMsg').className = 'msg ' + cls;
+  $('actionMsg').textContent = text;
+}
+const withHints = (title, hints) => title + (hints && hints.length ? '\n' + hints.join('\n') : '');
+
 $('btnTest').onclick = async () => {
   await setBusy(true);
+  showAction('info', '测试中…');
   const r = await safe('测试连接', () => send({ type: 'test' }));
-  if (r && r.auth && !r.auth.ok) {
-    $('cfgTitle').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    $('adminToken').focus();
-  }
+  if (!r || !r.health) showAction('bad', '✗ 测试没有拿到结果' + (r && r.error ? '：' + r.error : ''));
+  else if (!r.health.ok) showAction('bad', '✗ ' + withHints(r.health.title, r.health.hints));
+  else if (r.auth && !r.auth.ok) showAction('bad', '✗ ' + withHints(r.auth.title, r.auth.hints));
+  else showAction('ok', '✓ ' + r.health.title + (r.auth ? '；' + r.auth.title : ''));
   await refresh();
 };
-$('btnRepush').onclick = async () => { await setBusy(true); await safe('重推', () => send({ type: 'repush' })); await refresh(); };
+$('btnRepush').onclick = async () => {
+  await setBusy(true);
+  showAction('info', '推送中…');
+  const r = await safe('重推', () => send({ type: 'repush' }));
+  if (!r) showAction('bad', '✗ 重推没有拿到结果');
+  else if (r.error) showAction('bad', '✗ ' + r.error);
+  else showAction(r.ok ? 'ok' : 'bad', (r.ok ? '✓ ' : '✗ ') + withHints(r.title, r.hints));
+  await refresh();
+};
 $('btnClear').onclick = async () => {
   await safe('清空', () => send({ type: 'clear' }));
   await refresh();
@@ -265,6 +282,7 @@ $('btnSave').onclick = async () => {
   const r = await safe('保存', () => send({ type: 'save', addr: $('addr').value.trim(), adminToken: $('adminToken').value }));
   if (!r || r.ok === false) return;
   const failedBefore = store.lastPush && !store.lastPush.ok;
+  $('actionMsg').hidden = true;                    // 配置变了，之前的测试/推送结果不再作数
   flash($('saveMsg'), 'ok', failedBefore && report && report.canRepush ? '已保存。上次推送失败过，点「重推上次令牌」' : '已保存');
   await checkAddr();
   await refresh();
