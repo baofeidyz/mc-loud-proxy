@@ -214,7 +214,7 @@ async function push(payload, { manual }) {
       if (r.ok && j && j.ok) {
         res.ok = true;
         res.title = '已写入代理：账号 ' + (mask(j.account) || '未知') + '，令牌到期 ' + fmtExp(j.expiresAt);
-      } else if (r.status === 403) Object.assign(res, forbidden(cfg));
+      } else if (r.status === 403) Object.assign(res, forbidden(cfg, msg));
       else if (r.status === 400 && /Basic/.test(msg)) Object.assign(res, rejected(info, cfg));
       else if (r.status === 401 || r.status === 404 || r.status === 405 || r.status === 501) Object.assign(res, wrongPath(cfg, r.status));
       else if (r.status >= 500) Object.assign(res, { title: '代理内部错误 HTTP ' + r.status + (msg ? '：' + msg : ''), hints: ['看代理的运行日志（Docker 用 docker logs），确认 /setup 为什么报错'] });
@@ -252,8 +252,10 @@ function netError(e, cfg) {
   return { title: '连不上代理 ' + cfg.base + '（' + ((e && e.message) || '网络错误') + '）', hints };
 }
 
-function forbidden(cfg) {
+function forbidden(cfg, serverMessage) {
+  // 带上代理的原话：分得清「这里填错了」和「代理自己没配 ADMIN_TOKEN」
   const hints = [
+    ...(serverMessage ? ['代理返回：' + serverMessage] : []),
     '这次请求不是从代理本机的回环地址到达的。代理跑在 Docker 里（哪怕端口只映射到 127.0.0.1）或另一台机器上时都会这样，必须带 adminToken',
     cfg.adminToken
       ? '已经填了 adminToken，但和代理的 ADMIN_TOKEN 不一致。核对启动代理时设置的值（环境变量 ADMIN_TOKEN，或 config.json 的 adminToken），注意不要带首尾空格'
@@ -380,7 +382,7 @@ async function authProbe(cfg) {
   if (cfg.adminToken) headers['x-admin-token'] = cfg.adminToken;
   const r = await request(cfg, '/setup', { method: 'POST', headers, body: JSON.stringify({ text: '' }) }, 8000);
   if (!r.net) return { ok: false, title: '探测 /setup 失败', hints: [r.abort ? '代理 8 秒内没有响应' : String((r.err && r.err.message) || '网络错误')] };
-  if (r.status === 403) return { ok: false, title: '代理不认当前的 adminToken（HTTP 403）', hints: forbidden(cfg).hints.slice(1) };
+  if (r.status === 403) return { ok: false, title: '代理不认当前的 adminToken（HTTP 403）', hints: forbidden(cfg, (r.j && r.j.error && r.j.error.message) || '').hints.slice(1) };
   if (r.status === 400) return { ok: true, title: cfg.adminToken ? '代理接受了当前的 adminToken' : '代理接受来自这里的推送（未带 adminToken）' };
   return { ok: false, title: '探测 /setup 得到意料之外的 HTTP ' + r.status, hints: ['正常应答是 400（空内容）或 403（adminToken 不对）。确认这个端口上跑的是最新版 mc-loud-proxy'] };
 }

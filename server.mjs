@@ -4478,8 +4478,13 @@ document.getElementById('s').onclick=async()=>{
     if (p === '/setup' && req.method === 'POST') {
       const ip = String(req.socket.remoteAddress || '');
       const loopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-      if (!loopback && String(req.headers['x-admin-token'] || '').trim() !== CFG.adminToken)
-        return bad(res, 403, '只允许本机访问，或提供 x-admin-token', 'forbidden');
+      // 【2026-12-03 安全修正】没配 ADMIN_TOKEN 时必须直接拒：原判断是「请求头 === 配置值」，
+      // 两边都是空串时相等，等于对局域网不设防（Docker 端口映射后来源是网关，不算回环）。
+      if (!loopback) {
+        const token = String(req.headers['x-admin-token'] || '').trim();
+        if (!CFG.adminToken.trim()) return bad(res, 403, '只允许本机访问；跨机推送需要先给代理配置 ADMIN_TOKEN，再在请求头里带上 x-admin-token', 'forbidden');
+        if (token !== CFG.adminToken) return bad(res, 403, '只允许本机访问，或提供正确的 x-admin-token', 'forbidden');
+      }
       const b = await readBody(req);
       const raw = String(b.text || b.authorization || '');
       let hit = /Basic\s+[A-Za-z0-9+/=]+/i.exec(raw);
